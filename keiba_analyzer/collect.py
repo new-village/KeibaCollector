@@ -9,7 +9,7 @@ import pyarrow as pa
 
 from .merge import apply_race, with_column
 from .odds import fetch_odds, ingest_odds, save_history
-from .storage import MARKETS, insert_horses, partition, publish, read_rows, summary
+from .storage import MARKETS, partition, publish, read_rows, replace_horses, summary
 
 logger = logging.getLogger(__name__)
 
@@ -89,22 +89,21 @@ def ingest(root: Path, source: str, entity_ids: list[str]):
             info = summary(path)
             rows = read_rows(path)
         pending = set(info.get("pending_results", []))
-        changed = False
         for race, runners in records:
             rid = race["race_id"]
             if rid not in rows:
                 info["closed"] = False
-                pending.add(rid)
-            if apply_race(rows, source, race, runners):
-                changed = True
+            apply_race(rows, source, race, runners)
             if source == "result":
                 pending.discard(rid)
                 if rid in info["missing"]:
                     info["missing"].remove(rid)
-        if changed:
-            save_month(path, rows, info, pending)
+            else:
+                # The replacement is no longer a complete result.
+                pending.add(rid)
+        save_month(path, rows, info, pending)
     if profiles:
-        insert_horses(root, profiles)
+        replace_horses(root, profiles)
 
 
 def collect_month(

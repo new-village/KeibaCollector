@@ -36,12 +36,12 @@ def load(path):
 
 
 @pytest.mark.parametrize("first", ["entry", "horse"])
-def test_first_insert_wins_per_key(tmp_path, client, first):
+def test_last_write_wins_per_key(tmp_path, client, first):
     path = partition(tmp_path, 2025, 6)
 
     def fetch(source, entity):
         if source == "horse":
-            return {"horse_id": entity, "owner": "first"}, [
+            return {"horse_id": entity, "owner": "first", "breeder": "original"}, [
                 (race("horse"), runner(rank=2))
             ]
         return race("entry"), [runner(pre_rating=90), runner(OTHER)]
@@ -51,23 +51,29 @@ def test_first_insert_wins_per_key(tmp_path, client, first):
     for source in order:
         ingest(tmp_path, source, [HID if source == "horse" else RID])
     row = load(path)
-    assert row["race_name"] == first
+    assert row["race_name"] == order[-1]
     assert len(row["runners"]) == 2
-    assert row["runners"][0]["rank"] == (2 if first == "horse" else None)
-    assert row["runners"][0]["pre_rating"] == (90 if first == "entry" else None)
+    assert row["runners"][0]["rank"] == (2 if order[-1] == "horse" else None)
+    assert row["runners"][0]["pre_rating"] == (90 if order[-1] == "entry" else None)
     assert summary(path)["pending_results"] == [RID]
-    before = path.read_bytes()
     client.load.side_effect = None
     client.load.return_value = (
         {"horse_id": HID, "owner": "later"},
         [(race("later"), runner(rank=1))],
     )
     ingest(tmp_path, "horse", [HID])
-    client.load.return_value = (race("later"), [runner(weight=500)])
+    assert load(path)["runners"][0]["rank"] == 1
+    client.load.return_value = (race("entry again"), [runner(weight=500)])
     ingest(tmp_path, "entry", [RID])
-    assert path.read_bytes() == before
+    row = load(path)
+    assert row["race_name"] == "entry again"
+    assert row["runners"][0]["weight"] == 500
+    assert row["runners"][0]["rank"] is None
+    assert row["runners"][1]["horse_id"] == OTHER
+    assert "source" not in row and "source" not in row["runners"][0]
     horses = pq.read_table(tmp_path / "horses" / "data.parquet").to_pylist()
-    assert len(horses) == 1 and horses[0]["owner"] == "first"
+    assert len(horses) == 1 and horses[0]["owner"] == "later"
+    assert horses[0]["breeder"] is None
 
 
 def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
@@ -101,9 +107,10 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
     assert updated["runners"][1] == row["runners"][1]
     assert updated["odds"] == row["odds"]
     client.load.return_value = (race("entry"), [runner(rank=1)])
-    before = path.read_bytes()
     ingest(tmp_path, "entry", [RID])
-    assert path.read_bytes() == before
+    assert load(path)["race_name"] == "entry"
+    assert load(path)["runners"][0]["status"] is None
+    assert summary(path)["pending_results"] == [RID]
 
 
 def test_history_each_month_and_unkeyed_start(tmp_path, client, caplog):
@@ -125,12 +132,11 @@ def test_history_each_month_and_unkeyed_start(tmp_path, client, caplog):
 def test_identity_fallback_and_conflict():
     before = [runner(None, horse_number=1)]
     after = [runner(horse_number=1)]
-    assert merge_runners(before, after, replace=False) == (before, False)
-    assert merge_runners(before, after, replace=True) == (after, True)
+    assert merge_runners(before, after) == after
     with pytest.raises(ValueError):
-        merge_runners(after, [runner(OTHER, horse_number=1)], replace=True)
+        merge_runners(after, [runner(OTHER, horse_number=1)])
     with pytest.raises(ValueError):
-        merge_runners([], [runner(None)], replace=False)
+        merge_runners([], [runner(None)])
 
 
 def test_legacy_parquet(tmp_path, client):
@@ -156,9 +162,11 @@ def test_legacy_parquet(tmp_path, client):
     assert load(path)["runners"][0]["rank"] == 3
 
 
-def test_duplicate_insert_in_same_response():
-    first = runner(rank=1)
-    assert merge_runners([], [first, runner(rank=2)], replace=False) == ([first], True)
+def test_duplicate_keys_in_one_response_fail_before_publish(tmp_path, client):
+    client.load.return_value = (race("entry"), [runner(rank=1), runner(rank=2)])
+    with pytest.raises(ValueError, match="Duplicate"):
+        ingest(tmp_path, "entry", [RID])
+    assert not partition(tmp_path, 2025, 6).exists()
 
 
 def test_ingest_cli(tmp_path, client, monkeypatch):
@@ -172,3 +180,52 @@ def test_ingest_cli(tmp_path, client, monkeypatch):
     main()
     client.load.assert_called_once_with("entry", RID)
     assert load(partition(tmp_path, 2025, 6))["race_name"] == "entry"
+
+
+@pytest.mark.parametrize("source", ["entry", "horse"])
+def test_overwrite_completed_result_and_restore_with_collect(tmp_path, client, source):
+    path = partition(tmp_path, 2025, 6)
+    result = (
+        {
+            **race("result"),
+            "weather": "晴",
+            "payouts": [{"bet_type": "win", "numbers": (1,), "payout_yen": 240}],
+            "refunds": [],
+        },
+        [runner(rank=1, horse_number=1), runner(OTHER, rank=2, horse_number=2)],
+    )
+    odds = {m: [] for m in get_args(ks.BetType)}
+    odds.update(race_id=RID, source_time=time(9, 40))
+    odds["win"] = [{"race_id": RID, "numbers": (1,), "odds": 2.4}]
+    client.race_list.return_value = [RID]
+    client.load.side_effect = [result, odds]
+    collect(tmp_path, [2025], [6], False)
+    original = load(path)
+    assert summary(path)["closed"]
+    client.load.side_effect = None
+    if source == "horse":
+        client.load.return_value = ({"horse_id": HID}, [(race("horse"), runner())])
+        ids = [HID]
+    else:
+        client.load.return_value = (race("entry"), [runner()])
+        ids = [RID]
+    for _ in range(2):
+        ingest(tmp_path, source, ids)
+    replaced = load(path)
+    assert replaced["race_name"] == source and replaced["weather"] is None
+    assert replaced["runners"][0]["rank"] is None
+    assert replaced["runners"][0]["horse_number"] is None
+    assert len(replaced["runners"]) == 2
+    assert replaced["runners"][1] == original["runners"][1]
+    for key in ("payouts", "refunds", "odds"):
+        assert replaced[key] == original[key]
+    assert summary(path)["pending_results"] == [RID]
+    client.load.reset_mock()
+    client.load.return_value = result
+    collect(tmp_path, [2025], [6], False)
+    client.load.assert_called_once_with("result", RID)
+    assert load(path) == original
+    assert summary(path)["pending_results"] == []
+    client.load.return_value = ({**result[0], "payouts": []}, result[1])
+    ingest(tmp_path, "result", [RID])
+    assert load(path)["payouts"] == []

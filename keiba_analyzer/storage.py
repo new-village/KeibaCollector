@@ -100,7 +100,7 @@ def publish(path: Path, rows: list[pa.Table], info: dict):
     write_table(path, table)
 
 
-def insert_horses(root, profiles):
+def replace_horses(root, profiles):
     path = root / "horses" / "data.parquet"
     previous = []
     if path.exists():
@@ -112,11 +112,8 @@ def insert_horses(root, profiles):
     if len(horses) != len(previous):
         raise ValueError("Duplicate horse ID in horses")
     for profile in profiles:
-        horses.setdefault(profile["horse_id"], profile)
-    if len(horses) > len(previous):
-        write_table(
-            path, pa.Table.from_pylist(list(horses.values()), schema=HORSE_SCHEMA)
-        )
+        horses[profile["horse_id"]] = profile
+    write_table(path, pa.Table.from_pylist(list(horses.values()), schema=HORSE_SCHEMA))
 
 
 def write_table(path, table):
