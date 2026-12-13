@@ -118,11 +118,12 @@ def collect_month(
     }
     publish(path, rows, info)
     logger.info(
-        "Saved %s races=%d runners=%d missing=%d",
+        "Saved %s races=%d runners=%d missing=%d missing_odds=%d",
         path,
         len(rows),
         info["runners"],
         len(missing),
+        len(missing_odds),
     )
 
 

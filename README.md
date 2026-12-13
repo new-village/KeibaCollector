@@ -15,7 +15,7 @@ python -m keiba_analyzer collect --year 2025 --month 6 --limit 1
 python -m keiba_analyzer api
 ```
 
-別の端末で `curl http://localhost:8080/results/2025` を実行すると、収集済みの月ごとの件数と欠損IDが確認できます。ヘルスチェックは `GET /healthz`、API 仕様は `/docs` です。ローカルでは認証を行いません。
+別の端末で `curl http://localhost:8080/results/2025` を実行すると、収集済みの月ごとの件数と欠損IDが確認できます。ヘルスチェックは `GET /health`、API 仕様は `/docs` です。ローカルでは認証を行いません。
 
 ## Google Cloud
 

@@ -69,7 +69,7 @@ def test_years_and_api(tmp_path, client):
     assert row["odds"]["trifecta"][0]["numbers"] == [1, 2, 3]
     assert row["payouts"][0]["numbers"] == [1]
     with TestClient(create_app(tmp_path)) as api:
-        assert api.get("/healthz").status_code == 200
+        assert api.get("/health").status_code == 200
         assert api.get("/results/2023").status_code == 404
         assert api.get("/results/2024").json()["races"] == 24
 
