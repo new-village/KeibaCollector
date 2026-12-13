@@ -8,11 +8,14 @@ volume="name=data,type=cloud-storage,bucket=$PROJECT_ID-$name,mount-options=uid=
 common=(--project="$PROJECT_ID" --region="$region" --image="$image" --quiet
         --set-env-vars=DATA_DIR=/data --clear-volumes --clear-volume-mounts
         --add-volume-mount=volume=data,mount-path=/data)
-for job in history weekly entry odds; do
+jobs=(history weekly entry odds live)
+if [[ "${LIVE_ONLY:-0}" == 1 ]]; then jobs=(live); fi
+for job in "${jobs[@]}"; do
   args=""
   case "$job" in
     history) timeout=72h; args=--previous-month ;;
     weekly) timeout=4h ;;
+    live) timeout=9h ;;
     *) timeout=10m ;;
   esac
   gcloud run jobs deploy "$name-$job" "${common[@]}" \
@@ -21,7 +24,7 @@ for job in history weekly entry odds; do
     --args="$args" --tasks=1 --parallelism=1 --task-timeout="$timeout" --max-retries=0 --memory=2Gi --cpu=1
 done
 
-if [[ "${JOBS_ONLY:-0}" == 1 ]]; then
+if [[ "${JOBS_ONLY:-0}" == 1 || "${LIVE_ONLY:-0}" == 1 ]]; then
   exit 0
 fi
 gcloud run deploy "$name-api" "${common[@]}" \

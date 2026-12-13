@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run after deploying both Cloud Run jobs. Reapply to update the schedules.
+# Run after deploying the Cloud Run jobs. Reapply to update the schedules.
 set -euo pipefail
 : "${PROJECT_ID:?}"
 region=asia-northeast1
@@ -33,5 +33,19 @@ configure_schedule() {
     --oauth-service-account-email="$account" --oauth-token-scope=https://www.googleapis.com/auth/cloud-platform
 }
 
-configure_schedule history '0 0 2 * *'
-configure_schedule weekly '0 20 * * FRI,SAT'
+# Read the same Japan-time start as the image. Run with the project's Python.
+live_cron=$(python3 - "$(dirname "$0")/../keiba_collector/live.toml" <<'PYTHON'
+import sys
+import tomllib
+from datetime import datetime
+
+with open(sys.argv[1], "rb") as config:
+    start = datetime.strptime(tomllib.load(config)["start_time"], "%H:%M")
+print(f"{start.minute} {start.hour} * * *")
+PYTHON
+)
+if [[ "${LIVE_ONLY:-0}" != 1 ]]; then
+  configure_schedule history '0 0 2 * *'
+  configure_schedule weekly '0 20 * * FRI,SAT'
+fi
+configure_schedule live "$live_cron"

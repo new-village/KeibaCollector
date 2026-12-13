@@ -78,6 +78,14 @@ def store_entities(root, client, source, entity_ids, *, skip_unpublished=False):
             months[entity_id[:6]].append((race, runners))
             horse_ids.update(r["horse_id"] for r in runners if r.get("horse_id"))
 
+    save_races(root, source, months)
+    if profiles:
+        replace_horses(root, profiles)
+    return horse_ids
+
+
+def save_races(root, source, months):
+    """Apply already fetched records without a second request to JRA."""
     for ym, records in months.items():
         year, month = int(ym[:4]), int(ym[4:])
         path = partition(root, year, month)
@@ -121,9 +129,6 @@ def store_entities(root, client, source, entity_ids, *, skip_unpublished=False):
                 # The replacement is no longer a complete result.
                 pending.add(rid)
         save_month(path, rows, info, pending)
-    if profiles:
-        replace_horses(root, profiles)
-    return horse_ids
 
 
 def fetch_horses(root, client, ids):

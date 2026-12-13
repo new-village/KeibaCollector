@@ -34,6 +34,10 @@ def main():
     weekly = commands.add_parser(
         "weekly", help="Collect published entries and horses through JST today + 7 days"
     )
+    live = commands.add_parser("live", help="Run today's entry and odds schedule (JST)")
+    live.add_argument(
+        "--config", type=Path, default=Path(__file__).with_name("live.toml")
+    )
     entry = commands.add_parser("entry", help="Update one race card")
     odds = commands.add_parser("odds", help="Save one odds snapshot")
     for cmd in (entry, odds):
@@ -43,7 +47,7 @@ def main():
             type=numeric("[0-9]{16}", "a 16-digit race ID"),
         )
     api = commands.add_parser("api", help="Serve collection summaries")
-    for cmd in (history, weekly, entry, odds, api):
+    for cmd in (history, weekly, live, entry, odds, api):
         cmd.add_argument(
             "--data-dir", type=Path, default=os.getenv("DATA_DIR", "./data")
         )
@@ -75,6 +79,10 @@ def main():
             )
     elif args.command == "weekly":
         jobs.weekly(args.data_dir)
+    elif args.command == "live":
+        from .live import run
+
+        run(args.data_dir, args.config)
     elif args.command == "entry":
         jobs.entry(args.data_dir, args.race_id)
     elif args.command == "odds":

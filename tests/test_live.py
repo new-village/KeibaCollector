@@ -1,0 +1,209 @@
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from unittest.mock import Mock, call
+
+import keibascraper as ks
+import pytest
+
+from keiba_collector import live
+from keiba_collector.__main__ import main
+from keiba_collector.odds import JST, history_path, read_history
+from keiba_collector.storage import MARKETS, partition, read_rows
+
+CONFIG = Path(live.__file__).with_name("live.toml")
+SETTINGS = live.Settings.read(CONFIG)
+RID = "2026121306050401"
+OTHER = "2026121307050401"
+
+
+def at(value):
+    return datetime.combine(
+        datetime(2026, 12, 13).date(), time.fromisoformat(value), JST
+    )
+
+
+class Day:
+    def __init__(self, posts, start="08:30"):
+        self.current = at(start)
+        self.posts = posts
+        self.calls = []
+        self.step = 0
+        self.race_list = Mock(return_value=list(posts))
+        self.exceptions = {}
+        self.status = {}
+
+    def sleep(self, seconds):
+        assert seconds >= 0
+        self.current += timedelta(seconds=seconds)
+
+    def load(self, kind, rid):
+        stamp = self.current
+        key = (kind, rid, stamp.strftime("%H:%M"))
+        self.calls.append(key)
+        self.sleep(self.step)
+        if key in self.exceptions:
+            raise self.exceptions[key]
+        if kind == "entry":
+            post = self.posts[rid]
+            if callable(post):
+                post = post(stamp)
+            return {"race_id": rid, "race_time": post}, [
+                {
+                    "race_id": rid,
+                    "horse_id": "2022100001",
+                    "status": self.status.get(rid),
+                }
+            ]
+        assert kind == "odds"
+        markets = {m: [] for m in MARKETS}
+        markets["win"] = [{"race_id": rid, "numbers": (1,), "odds": 3.4}]
+        return dict(markets, race_id=rid, source_time=stamp.time())
+
+    def run(self, root, settings=SETTINGS):
+        live.collect_day(
+            root, self, settings, now=lambda: self.current, sleep=self.sleep
+        )
+
+    def quotes(self, rid=RID):
+        return [t for k, r, t in self.calls if k == "odds" and r == rid]
+
+
+def test_full_day_three_tracks_36_races(tmp_path):
+    # All three venues deliberately start together. Allow for the shared
+    # client's normal request spacing instead of assuming simultaneous I/O.
+    posts = {
+        f"20261213{track:02}0504{n + 1:02}": (
+            at("09:30") + timedelta(minutes=38 * n)
+        ).time()
+        for track in (6, 7, 9)
+        for n in range(12)
+    }
+    day = Day(posts)
+    day.step = 2.5
+    day.race_list.return_value += list(posts)
+    day.run(tmp_path)
+    day.race_list.assert_called_once_with(2026, 12, 13)
+    assert [rid[-2:] for _, rid, _ in day.calls[:3]] == ["01"] * 3
+    entries = read_rows(partition(tmp_path, 2026, 12))
+    quotes = read_history(history_path(tmp_path, RID))
+    assert len(entries) == 36 and len(quotes) == 216
+    for rid, post in posts.items():
+        assert entries[rid]["race_time"][0].as_py() == post
+        stamp = datetime.combine(day.current.date(), post, JST)
+        assert ("entry", rid, (stamp - 50 * live.MINUTE).strftime("%H:%M")) in day.calls
+        expected = [
+            (stamp - m * live.MINUTE).strftime("%H:%M") for m in (30, 10, 5, 4, 2, 1)
+        ]
+        assert day.quotes(rid) == expected
+        assert all((rid, t.replace(":", "")) in quotes for t in expected)
+    assert day.current < at("17:00")
+
+
+def test_non_meeting_day_and_outside_window(tmp_path):
+    for t in ("08:29", "08:30", "17:00", "18:00"):
+        day = Day({}, t)
+        day.run(tmp_path)
+        assert day.race_list.call_count == int(t == "08:30")
+        assert not day.calls
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_restart_skips_elapsed_slots(tmp_path):
+    day = Day({RID: time(10), OTHER: time(9, 30)}, "09:55:15")
+    day.run(tmp_path)
+    assert day.quotes() == ["09:56", "09:58", "09:59"]
+    assert day.quotes(OTHER) == []
+    assert not partition(tmp_path, 2026, 12).exists()
+
+
+def test_same_minute_prefers_odds_and_closer_post(tmp_path):
+    late = "2026121309050401"
+    day = Day({RID: time(10, 30), OTHER: time(10, 1), late: time(10, 50)})
+    day.run(tmp_path)
+    assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
+        ("odds", OTHER),
+        ("odds", RID),
+        ("entry", late),
+    ]
+
+
+def test_reschedule_only_affected_race(tmp_path):
+    day = Day(
+        {
+            RID: lambda now: time(10) if now < at("09:45") else time(10, 5),
+            OTHER: time(10),
+        }
+    )
+    day.run(tmp_path)
+    assert day.quotes() == ["09:30", "09:55", "10:00", "10:01", "10:03", "10:04"]
+    assert day.quotes(OTHER) == ["09:30", "09:50", "09:55", "09:56", "09:58", "09:59"]
+    assert read_rows(partition(tmp_path, 2026, 12))[RID]["race_time"][
+        0
+    ].as_py() == time(10, 5)
+
+
+def test_cancelled_postponed_and_missing(tmp_path):
+    day = Day(
+        {
+            RID: time(10),
+            OTHER: time(10, 30),
+            "2026121306050402": time(11),
+            "2026121306050403": None,
+        }
+    )
+    day.status["2026121306050402"] = "取消"
+    day.exceptions["entry", RID, "09:48"] = ks.DataNotFoundError(
+        "entry", RID, "not listed"
+    )
+    day.posts[OTHER] = lambda now: time(10, 30) if now < at("09:40") else time(17, 5)
+    day.run(tmp_path)
+    assert day.quotes() == ["09:30"]
+    assert Counter(r for kind, r, _ in day.calls if kind == "odds") == {RID: 1}
+    assert day.current < at("10:00")
+
+
+def test_odds_error_does_not_stop_other_slots(tmp_path):
+    day = Day({RID: time(10), OTHER: time(10)})
+    day.exceptions["odds", RID, "09:30"] = ks.FetchError("offline")
+    day.exceptions["odds", OTHER, "09:50"] = ks.DataNotFoundError(
+        "odds", OTHER, "unavailable"
+    )
+    with pytest.raises(RuntimeError, match="1 failed"):
+        day.run(tmp_path)
+    rows = read_history(history_path(tmp_path, RID))
+    assert len(rows) == 10 and all((r, "0959") in rows for r in (RID, OTHER))
+
+
+def test_skip_late_response_at_shutdown(tmp_path):
+    day = Day({RID: time(17), OTHER: time(17, 1)}, "16:58:01")
+    day.step = 65
+    with pytest.raises(RuntimeError, match="1 failed"):
+        day.run(tmp_path)
+    assert not list(tmp_path.rglob("*.parquet"))
+    assert day.quotes(OTHER) == []
+
+
+def test_custom_settings_and_invalid_offsets(tmp_path):
+    day = Day({RID: time(10)})
+    day.run(
+        tmp_path, replace(SETTINGS, entry_minutes_before=[40], odds_minutes_before=[15])
+    )
+    assert ("entry", RID, "09:20") in day.calls
+    assert day.quotes() == ["09:45"]
+    for bad in ("[0]", "[false]", "[5,5]"):
+        path = tmp_path / "live.toml"
+        path.write_text(CONFIG.read_text().replace("[50]", bad))
+        with pytest.raises(ValueError):
+            live.Settings.read(path)
+
+
+def test_live_command(monkeypatch, tmp_path):
+    run = Mock()
+    monkeypatch.setattr(live, "run", run)
+    monkeypatch.setattr(
+        "sys.argv", ["keiba_collector", "live", "--data-dir", str(tmp_path)]
+    )
+    main()
+    assert run.call_args == call(tmp_path, CONFIG)

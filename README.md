@@ -2,7 +2,7 @@
 
 KeibaCollector は、[KeibaScraper 4.0.3](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
 
-ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから4つの Cloud Run Job を実行し、Cloud Storage に保存します。収集状況を確認する参照用 API は、別の Cloud Run Service `keiba-collector-api` で動作します。
+ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから5つの Cloud Run Job を実行し、Cloud Storage に保存します。収集状況を確認する参照用 API は、別の Cloud Run Service `keiba-collector-api` で動作します。
 
 ## ジョブ一覧
 
@@ -10,6 +10,7 @@ KeibaCollector は、[KeibaScraper 4.0.3](https://github.com/new-village/KeibaSc
 |---|---|---|---|
 | 過去データ取得 | `keiba-collector-history` | `YYYY`、`YYYY,MM` または `--previous-month` | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
 | 今後1週間の出馬表取得 | `keiba-collector-weekly` | なし | 公開済みの全対象レースの `entry` を処理した後に `horse` |
+| 開催当日の収集 | `keiba-collector-live` | なし | 全会場の発走時刻に合わせて `entry` と `odds` を取得 |
 | 出馬表更新 | `keiba-collector-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
 | オッズ取得 | `keiba-collector-odds` | `RACE_ID` | 指定した1レースの `odds` のみ。全8券種を1時点分 |
 
@@ -20,14 +21,33 @@ KeibaCollector は、[KeibaScraper 4.0.3](https://github.com/new-village/KeibaSc
 
 ## 定期実行
 
-Cloud Scheduler から次の2ジョブを日本時間（`Asia/Tokyo`）で起動します。
+Cloud Scheduler から次の3ジョブを日本時間（`Asia/Tokyo`）で起動します。
 
 | ジョブ | 実行日時 | 対象 |
 |---|---|---|
 | `history` | 毎月2日 00:00 | 前月の1か月分。1月2日は前年12月分 |
 | `weekly` | 毎週金曜・土曜 20:00 | 起動日から7日後までの公開済み出馬表と競走馬 |
+| `live` | 毎日 08:30 | 当日分。非開催日は一覧を確認して終了 |
 
-Cloud Run の `history` は引数を上書きしない場合に `--previous-month` で起動します。ローカルで同じ期間を指定するには `python -m keiba_collector history --previous-month` を使います。`entry` と `odds` の自動実行は設定していません。
+Cloud Run の `history` は引数を上書きしない場合に `--previous-month` で起動します。ローカルで同じ期間を指定するには `python -m keiba_collector history --previous-month` を使います。個別の `entry` と `odds` は手動用です。
+
+### 開催当日の収集（live）
+
+毎朝 `race_list` で当日のレースIDを取得し、各会場の第1レースから順に出馬表で発走時刻を確認します。`weekly` の保存データがなくても動作します。1つのプロセスが当日の予定を管理し、次の処理まで待機します。
+
+| 処理 | 発走までの時間 | 15:40 発走の例 |
+|---|---|---|
+| 出馬表の更新 | 50分前 | 14:50 |
+| 全8券種のオッズ取得 | 30・10・5・4・2・1分前 | 15:10、15:30、15:35、15:36、15:38、15:39 |
+| 出馬表での時刻・中止の再確認 | 32・12・3分前 | 15:08、15:28、15:37 |
+
+- 3会場 × 12レースでは、通常の保存予定は出馬表36回、オッズ216回です。朝の確認と再確認は別に行います。オッズの代表時刻が同じなら保存行は1つです。
+- 同じ分はオッズ、出馬表更新、再確認の順で、同じ処理では発走が近い順に取得します。KeibaScraper のアクセス間隔を保ち、同じ分の更新をファイルごとにまとめて書き込みます。通信状況によっては予定時刻から遅れることがあります。
+- 発走時刻の変更を確認したら、そのレースの出馬表を更新し、新しい時刻から残りの予定を計算し直します。出馬表の掲載終了、時刻不明、全頭取消・除外などを検知したレースはスキップします。変更や中止の検知は取得時の情報に依存します。
+- 途中で再起動した場合は過去の予定をさかのぼりません。予定の分を過ぎて未着手の処理は飛ばし、発走後に返ったオッズは保存しません。通信・解析エラーがあっても他の予定を続行し、最後に失敗を報告します。
+- 全予定の完了で終了します。17:00以降は新たに取得せず、17:00を超える発走は対象外です。同時に同じ Parquet を更新する手動ジョブや `live` の二重起動は避けてください。
+
+時刻は日本時間です。[live.toml](keiba_collector/live.toml) で稼働時間と取得・再確認の間隔を変更できます。ローカルでは `python -m keiba_collector live --config PATH` で別の設定ファイルも指定できます。
 
 ## APIと保存先のマージマトリックス
 
@@ -62,6 +82,7 @@ Cloud Run の `history` は引数を上書きしない場合に `--previous-mont
 gcloud run jobs execute keiba-collector-history --region=asia-northeast1 --args=2025,06 --wait
 gcloud run jobs execute keiba-collector-history --region=asia-northeast1 --args=2025 --wait
 gcloud run jobs execute keiba-collector-weekly --region=asia-northeast1 --wait
+gcloud run jobs execute keiba-collector-live --region=asia-northeast1 --wait
 gcloud run jobs execute keiba-collector-entry --region=asia-northeast1 --args="$RACE_ID" --wait
 gcloud run jobs execute keiba-collector-odds --region=asia-northeast1 --args="$RACE_ID" --wait
 ```
@@ -74,7 +95,7 @@ gcloud run jobs execute keiba-collector-odds --region=asia-northeast1 --args="$R
 
 ## ローカル実行
 
-Python 3.13 を使用します。Cloud Run と同じ4つの処理をサブコマンドで選択します。
+Python 3.13 を使用します。Cloud Run と同じ5つの処理をサブコマンドで選択します。
 
 ```bash
 python3.13 -m venv .venv
@@ -83,6 +104,7 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 python -m keiba_collector history 2025 06
 python -m keiba_collector weekly
+python -m keiba_collector live
 python -m keiba_collector entry "$RACE_ID"
 python -m keiba_collector odds "$RACE_ID"
 python -m keiba_collector api

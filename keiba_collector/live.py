@@ -1,0 +1,215 @@
+"""Intraday JRA collection with one client and one Parquet writer."""
+
+import logging
+import time
+import tomllib
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from datetime import time as clock_time
+from pathlib import Path
+
+import keibascraper as ks
+
+from .jobs import save_races
+from .odds import JST, fetch_odds, save_history
+
+logger = logging.getLogger(__name__)
+MINUTE = timedelta(minutes=1)
+
+
+@dataclass(frozen=True)
+class Settings:
+    start_time: clock_time
+    end_time: clock_time
+    entry_minutes_before: list[int]
+    odds_minutes_before: list[int]
+    check_minutes_before: list[int]
+
+    @classmethod
+    def read(cls, path: Path):
+        with path.open("rb") as file:
+            data = tomllib.load(file)
+        for key in ("start_time", "end_time"):
+            data[key] = datetime.strptime(data[key], "%H:%M").time()
+        settings = cls(**data)
+        if settings.start_time >= settings.end_time:
+            raise ValueError("Invalid live collection window")
+        for kind, offsets in settings.offsets():
+            if (
+                not isinstance(offsets, list)
+                or any(type(m) is not int or not 0 < m < 1440 for m in offsets)
+                or len(set(offsets)) != len(offsets)
+            ):
+                raise ValueError(f"Invalid {kind} offsets")
+        return settings
+
+    def offsets(self):
+        yield "odds", self.odds_minutes_before
+        yield "entry", self.entry_minutes_before
+        yield "check", self.check_minutes_before
+
+
+@dataclass(frozen=True)
+class Event:
+    due: datetime
+    post: datetime
+    rid: str
+    kind: str
+
+    def priority(self):
+        return (
+            self.due,
+            ("odds", "entry", "check").index(self.kind),
+            self.post,
+            self.rid,
+        )
+
+
+def plan(settings, rid, post, since, end):
+    """Only future slots survive a restart or a change of post time."""
+    if post > end:
+        logger.warning("Beyond live window: %s %s", rid, post)
+        return []
+    return [
+        Event(post - offset * MINUTE, post, rid, kind)
+        for kind, offsets in settings.offsets()
+        for offset in offsets
+        if post - offset * MINUTE >= since
+        and not (kind == "check" and offset in settings.entry_minutes_before)
+    ]
+
+
+def read_card(client, rid):
+    race, runners = client.load("entry", rid)
+    if race["race_id"] != rid or any(r["race_id"] != rid for r in runners):
+        raise ValueError(f"Wrong race card: {rid}")
+    if (
+        not race["race_time"]
+        or not runners
+        or all(
+            r.get("status")
+            in {"取消", "除外", "中止", "競走中止", "出走取消", "競走除外"}
+            for r in runners
+        )
+    ):
+        raise ks.DataNotFoundError("entry", rid, "No post time or active runners")
+    return race, runners
+
+
+def now_jst():
+    return datetime.now(JST)
+
+
+def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
+    started = now()
+    day = started.date()
+    start = datetime.combine(day, settings.start_time, JST)
+    end = datetime.combine(day, settings.end_time, JST)
+    if not start <= started < end:
+        logger.info("Outside live window: %s", started)
+        return
+
+    ids = set(client.race_list(day.year, day.month, day.day))
+    if any(
+        len(rid) != 16
+        or not rid.isascii()
+        or not rid.isdigit()
+        or not rid.startswith(day.strftime("%Y%m%d"))
+        for rid in ids
+    ):
+        raise ValueError(f"Invalid live race list for {day}")
+    if not ids:
+        logger.info("No races on %s", day)
+        return
+    # Discover race 1 at every venue before race 2. Due events can interrupt
+    # discovery, e.g. when restarting in the middle of a meeting.
+    discover = deque(sorted(ids, key=lambda rid: (rid[-2:], rid)))
+    logger.info(
+        "Live %s races=%d venues=%d", day, len(ids), len({rid[8:10] for rid in ids})
+    )
+    pending = []
+    errors = 0
+    saved = 0
+    while (discover or pending) and now() < end:
+        pending.sort(key=Event.priority)
+        if not pending or pending[0].due > now():
+            if not discover:
+                sleep(max(0, (pending[0].due - now()).total_seconds()))
+                continue
+            rid = discover.popleft()
+            try:
+                race, _ = read_card(client, rid)
+            except ks.DataNotFoundError as exc:
+                logger.warning("Skipping %s: %s", rid, exc)
+                continue
+            except ks.KeibaScraperError:
+                logger.exception("Could not discover %s", rid)
+                errors += 1
+                continue
+            post = datetime.combine(day, race["race_time"], JST)
+            pending.extend(plan(settings, rid, post, started, end))
+            continue
+
+        # Collect simultaneous quotes first. Publish each affected file once
+        # per slot so disk I/O cannot delay another venue in that same slot.
+        due = pending[0].due
+        slot = [event for event in pending if event.due == due]
+        pending = [event for event in pending if event.due != due]
+        snapshots = []
+        entries = []
+        for event in slot:
+            rid = event.rid
+            if now() >= min(end, due + MINUTE, event.post):
+                logger.warning("Expired %s %s at %s", event.kind, rid, due)
+                errors += 1
+                continue
+            logger.info("Live %s %s due=%s post=%s", event.kind, rid, due, event.post)
+            try:
+                if event.kind == "odds":
+                    row = fetch_odds(client, rid)
+                    if row is not None and now() < min(event.post, end):
+                        snapshots.append(row)
+                    elif row is not None:
+                        logger.warning("Discarding late odds for %s", rid)
+                        errors += 1
+                    continue
+                race, runners = read_card(client, rid)
+            except ks.DataNotFoundError as exc:
+                logger.warning("Unavailable %s %s: %s", event.kind, rid, exc)
+                # A closed odds market alone does not imply a cancelled race.
+                if event.kind != "odds":
+                    pending = [e for e in pending if e.rid != rid]
+                continue
+            except ks.KeibaScraperError:
+                logger.exception("Failed %s %s", event.kind, rid)
+                errors += 1
+                continue
+
+            post = datetime.combine(day, race["race_time"], JST)
+            changed = post != event.post
+            if changed:
+                logger.info("Rescheduling %s from %s to %s", rid, event.post, post)
+                pending = [e for e in pending if e.rid != rid]
+                pending.extend(plan(settings, rid, post, now(), end))
+            if (event.kind == "entry" or changed) and now() < post <= end:
+                entries.append((race, runners))
+        if snapshots:
+            save_history(root, snapshots)
+        if entries:
+            save_races(root, "entry", {day.strftime("%Y%m"): entries})
+        saved += len(snapshots) + len(entries)
+
+    logger.info(
+        "Live finished %s races=%d saved=%d errors=%d", day, len(ids), saved, errors
+    )
+    if errors:
+        raise RuntimeError(
+            f"Live collection ended with {errors} failed or expired requests"
+        )
+
+
+def run(root: Path, config: Path):
+    settings = Settings.read(config)
+    with ks.Client(timeout=8, retries=1) as client:
+        collect_day(root, client, settings)
