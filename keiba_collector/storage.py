@@ -83,14 +83,19 @@ def partition(root: Path, year: int, month: int) -> Path:
     return root / "results" / f"year={year}" / f"month={month:02}" / "results.parquet"
 
 
+def collection_metadata(file: pq.ParquetFile) -> dict:
+    """Read collection flags from the same snapshot as the projected columns."""
+    if not compatible(file.schema_arrow):
+        raise ValueError("Unexpected results schema")
+    return {
+        **json.loads(file.metadata.metadata[b"collection"]),
+        "races": file.metadata.num_rows,
+    }
+
+
 def summary(path: Path) -> dict:
     with pq.ParquetFile(path) as file:
-        if not compatible(file.schema_arrow):
-            raise ValueError(f"Unexpected schema: {path}")
-        return {
-            **json.loads(file.metadata.metadata[b"collection"]),
-            "races": file.metadata.num_rows,
-        }
+        return collection_metadata(file)
 
 
 def publish(path: Path, rows: list[pa.Table], info: dict):

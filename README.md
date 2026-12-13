@@ -2,7 +2,7 @@
 
 KeibaCollector は、[KeibaScraper 4.0.4](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
 
-ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから5つの Cloud Run Job を実行し、Cloud Storage に保存します。収集状況を確認する参照用 API は、別の Cloud Run Service `keiba-collector-api` で動作します。
+ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから5つの Cloud Run Job を実行し、Cloud Storage に保存します。統計・収集状況・レースを確認する[参照用 API](#参照api) は、別の Cloud Run Service `keiba-collector-api` で動作します。
 
 ## ジョブ一覧
 
@@ -146,6 +146,52 @@ python -m keiba_collector api
 | 最終・確定 | `0940` | 最終値を追加 | 4 |
 
 キーには KeibaScraper の `OddsData["source_time"]` を使います。発走時刻は最終値を並べるための時刻です。実際に取得した日時は `collected_at` で確認できます。代表時刻が不明な場合や全券種が空の場合は履歴を追加しません。発走直前と最終値のキーが同じ場合は、後から取得した内容が残ります。
+
+## 参照API
+
+`keiba-collector-api` は保存済みの Parquet とそのメタデータだけを読みます。参照時に JRA への問い合わせやバッチ起動は行いません。Cloud Run は IAM 認証が必要です。呼び出し例は [Cloud Run の動作確認](cloud/README.md#動作確認) を参照してください。
+
+| GET | 内容 |
+|---|---|
+| `/races?date=2026-11-01` | 日本時間の指定日に開催される保存済みレース。発走時刻順、時刻未定は最後 |
+| `/races/{race_id}` | 16桁のレースIDで `race`、馬番順の `runners`、`has_result` を取得 |
+| `/stats` | 全期間または指定期間の件数 |
+| `/stats/monthly?year=2026` | 年月別の配列。年を省略すると全期間 |
+| `/stats/daily?year=2026&month=11` | 開催日別の配列 |
+| `/stats/storage` | 全体とデータ別のファイル数、バイト数、最終更新日時 |
+| `/quality?year=2026&month=11&limit=100` | 取得率、欠損件数・ID、重複件数 |
+| `/schema` | 論理データごとの一意キーと Parquet の列型 |
+| `/results/{year}` | 既存の年別集計と月別メタデータ |
+| `/health` | 稼働確認 |
+| `/openapi.json`、`/docs` | OpenAPI 定義と対話形式の API ドキュメント |
+
+### レースの検索
+
+ローカルで指定日の一覧から先頭のレースを選び、出走馬を確認する例です。
+
+```python
+import requests
+
+base = "http://localhost:8080"
+response = requests.get(f"{base}/races", params={"date": "2026-11-01"}, timeout=30)
+response.raise_for_status()
+cards = response.json()["races"]
+if cards:
+    detail = requests.get(f"{base}/races/{cards[0]['race_id']}", timeout=30)
+    detail.raise_for_status()
+    print(detail.json())
+```
+
+一覧は `date`、`count`、`races` を返します。該当日が未収集の場合も一覧は空配列です。詳細は未登録なら HTTP 404、不正な日付や ID は HTTP 422 です。時刻は日本時間の `HH:MM`、不明な値は `null` です。出馬表や馬の過去走だけが保存されたレースは `has_result=false` で、出走馬が一部しか登録されていない場合があります。詳細に時系列オッズは含みません。
+
+### 集計と品質の読み方
+
+`/stats`、`/stats/daily`、`/quality` は全期間、年指定、年月指定に対応します。月だけの指定はできません。時系列の配列にはデータまたは欠損記録がある期間だけが入ります。
+
+- `races` は保存行数、`results` は結果取得済みのレース数、`pending` は結果取得前のレース数です。`runners` は延べ出走頭数、`distinct_horses` は馬 ID の実数、`registered_horses` はそのうちプロフィールのある頭数です。`payouts` は払戻明細数です。
+- `races_with_odds` は結果取得済みで月別のオッズがあるレース数、`odds_snapshots` は日別履歴の保存行数です。
+- 取得率 `coverage_pct` は 0〜100 で、分母がゼロなら `null` です。結果は昨日までの保存済みレース、取得済みの結果と月別の欠損 ID の和集合が分母です。今日以降の未確定の出馬表は欠損に含めません。オッズは結果取得済みのレース、馬は出走データの異なる馬 ID が分母です。保存記録が一切ない開催は判定できません。
+- `limit` は各 `missing_ids` の最大表示件数（既定 100、0〜1000）です。欠損件数や取得率には影響しません。`duplicates` は同じキーの2件目以降の件数です。馬プロフィールの重複は常にマスタ全体を調べます。
 
 ## データ形式
 
