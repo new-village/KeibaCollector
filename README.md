@@ -2,6 +2,22 @@
 
 [KeibaScraper 4.0.3](https://github.com/new-village/KeibaScraper) で JRA のレース結果、出走馬の成績、払戻、全8券種のオッズを Parquet に保存します。レース結果は月別、オッズの履歴は開催日別です。同じコンテナで年別収集（`collect`）、ID 指定の取り込み（`ingest`）、参照 API（`api`）を実行できます。
 
+## ジョブ一覧
+
+Cloud Run Job は **`keiba-analyzer` 1件** です。実行ごとに `--args` で処理を選びます。バッチコマンドは `collect` と `ingest` の2つで、`ingest` は取得対象を4種類から選べます。
+
+| 処理 | Cloud Run の引数例 | 取得内容 | 本番（2026年12月13日確認） |
+|---|---|---|---|
+| 年・月別の一括収集 | `--args=collect,--year,2025,--month,6` | 日本時間の前日までのレース結果、出走馬、払戻、全8券種のオッズ | 利用可 |
+| 出馬表の取り込み | `--args=ingest,entry,RACE_ID` | 掲載中の出馬表と出走予定馬 | 未反映 |
+| 競走馬の取り込み | `--args=ingest,horse,HORSE_ID` | プロフィール、血統、過去走 | 未反映 |
+| レース結果の取り込み | `--args=ingest,result,RACE_ID` | 指定レースの成績、払戻、返還 | 未反映 |
+| オッズの取り込み | `--args=ingest,odds,RACE_ID` | 全8券種のオッズを1時点分 | 未反映 |
+
+`collect` は年が必須です。月を省くと年全体が対象になります。`RACE_ID` は16桁、`HORSE_ID` は10桁のIDに置き換えます。
+
+確認時の本番イメージは [15e29e2](https://github.com/new-village/KeibaAnalyzer/commit/15e29e23194d195f65bc9163d2d174dc87b43b61) です。本番の `collect` は月別の結果ファイルにオッズを保存します。`ingest` と日別のオッズ履歴を使うには、[リリース手順](cloud/README.md) に従って対応版をデプロイします。定期実行は未設定です。参照 API は別の Cloud Run Service `keiba-analyzer-api` で動作します。
+
 ## APIと保存先のマージマトリックス
 
 **全APIで、受け取ったレコードをキー単位で DELETE → INSERT します。** 同じキーがなければ新規追加、あれば行全体を置換します。— は書き込みなしです。
