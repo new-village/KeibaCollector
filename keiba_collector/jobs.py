@@ -246,20 +246,56 @@ def history(root: Path, year: int, month: int | None = None):
         fetch_horses(root, client, horse_ids)
 
 
+def collect_advance_odds(root, client, ids):
+    """Publish tomorrow's available prices before the longer horse phase."""
+    snapshots = []
+    failures = []
+    for rid in ids:
+        try:
+            row = fetch_odds(client, rid)
+        except ks.DataNotFoundError:
+            logger.warning("Advance odds not published: %s", rid)
+            continue
+        except ks.KeibaScraperError:
+            logger.exception("Failed to fetch advance odds: %s", rid)
+            failures.append(rid)
+            continue
+        if row is None:
+            continue
+        if row["source_time"][0].as_py() != "0000":
+            logger.warning("Skipping non-advance quote: %s", rid)
+            continue
+        snapshots.append(row)
+    save_history(root, snapshots)
+    logger.info(
+        "Advance odds: scheduled=%d saved=%d failed=%d",
+        len(ids),
+        len(snapshots),
+        len(failures),
+    )
+    return failures
+
+
 def weekly(root: Path):
     start = today()
     with ks.Client() as client:
         ids = set()
+        tomorrow = set()
         for offset in range(8):
             day = start + timedelta(days=offset)
             for rid in client.race_list(day.year, day.month, day.day):
                 if len(rid) != 16 or not rid.startswith(day.strftime("%Y%m%d")):
                     raise ValueError(f"Invalid race list for {day}")
                 ids.add(rid)
+                if offset == 1:
+                    tomorrow.add(rid)
         horse_ids = store_entities(
             root, client, "entry", sorted(ids), skip_unpublished=True
         )
+        failures = collect_advance_odds(root, client, sorted(tomorrow))
         fetch_horses(root, client, horse_ids)
+        if failures:
+            raise RuntimeError(f"Failed to collect advance odds: {failures}")
 
 
 def entry(root: Path, race_id: str):

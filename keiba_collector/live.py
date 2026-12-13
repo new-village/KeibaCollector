@@ -58,12 +58,8 @@ class Event:
     kind: str
 
     def priority(self):
-        return (
-            self.due,
-            ("odds", "entry", "check").index(self.kind),
-            self.post,
-            self.rid,
-        )
+        # Process the closest post first, checking its card before its odds.
+        return self.due, self.post, self.rid, self.kind == "odds"
 
 
 def plan(settings, rid, post, since, end):
@@ -110,6 +106,9 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
         logger.info("Outside live window: %s", started)
         return
 
+    # Cloud Run starts a few seconds after the scheduled minute. Include the
+    # opening slot (09:30 post, 08:30 odds) but never replay it on a later restart.
+    since = start if started < start + MINUTE else started
     ids = set(client.race_list(day.year, day.month, day.day))
     if any(
         len(rid) != 16
@@ -148,18 +147,21 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
                 errors += 1
                 continue
             post = datetime.combine(day, race["race_time"], JST)
-            pending.extend(plan(settings, rid, post, started, end))
+            pending.extend(plan(settings, rid, post, since, end))
             continue
 
-        # Collect simultaneous quotes first. Publish each affected file once
-        # per slot so disk I/O cannot delay another venue in that same slot.
+        # Publish each file once per slot. A check may also invalidate an
+        # odds event that has already been moved from pending into this slot.
         due = pending[0].due
         slot = [event for event in pending if event.due == due]
         pending = [event for event in pending if event.due != due]
         snapshots = []
         entries = []
+        invalidated = set()
         for event in slot:
             rid = event.rid
+            if rid in invalidated:
+                continue
             if now() >= min(end, due + MINUTE, event.post):
                 logger.warning("Expired %s %s at %s", event.kind, rid, due)
                 errors += 1
@@ -179,6 +181,7 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
                 logger.warning("Unavailable %s %s: %s", event.kind, rid, exc)
                 # A closed odds market alone does not imply a cancelled race.
                 if event.kind != "odds":
+                    invalidated.add(rid)
                     pending = [e for e in pending if e.rid != rid]
                 continue
             except ks.KeibaScraperError:
@@ -189,6 +192,7 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
             post = datetime.combine(day, race["race_time"], JST)
             changed = post != event.post
             if changed:
+                invalidated.add(rid)
                 logger.info("Rescheduling %s from %s to %s", rid, event.post, post)
                 pending = [e for e in pending if e.rid != rid]
                 pending.extend(plan(settings, rid, post, now(), end))

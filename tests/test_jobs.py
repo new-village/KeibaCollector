@@ -7,6 +7,7 @@ import pytest
 
 from keiba_collector import jobs
 from keiba_collector.__main__ import main
+from keiba_collector.odds import history_path, read_history
 from keiba_collector.storage import MARKETS, partition, read_rows, summary
 
 HID = "2022100001"
@@ -143,3 +144,80 @@ def test_history_period(monkeypatch, tmp_path, day, args, expected):
     monkeypatch.setattr("sys.argv", ["keiba_collector", "history", *args])
     main()
     run.assert_called_once_with(tmp_path, *expected)
+
+
+def prices(rid, stamp=time.min, value=2.5):
+    markets = {m: [] for m in MARKETS}
+    markets["win"] = [
+        {"race_id": rid, "numbers": (1,), "odds": value, "source_time": stamp}
+    ]
+    return dict(markets, race_id=rid, source_time=stamp)
+
+
+def test_weekly_only_tomorrow_and_preserves_daytime(tmp_path, client, monkeypatch):
+    monkeypatch.setattr(jobs, "today", lambda: date(2026, 12, 31))
+    today = "2026123106050801"
+    tomorrow = "2027010106010101"
+    later = "2027010206010201"
+    client.load.return_value = prices(tomorrow, time(8, 30))
+    jobs.odds(tmp_path, tomorrow)
+    path = history_path(tmp_path, tomorrow)
+    for value in (3.1, 4.5):
+        client.reset_mock()
+        client.race_list.side_effect = [[today], [tomorrow, tomorrow], [later]] + [
+            []
+        ] * 5
+        client.load.side_effect = [
+            card(today),
+            card(tomorrow),
+            card(later),
+            prices(tomorrow, value=value),
+            ({"horse_id": HID}, []),
+        ]
+        jobs.weekly(tmp_path)
+        assert client.load.call_args_list == [
+            call("entry", today),
+            call("entry", tomorrow),
+            call("entry", later),
+            call("odds", tomorrow),
+            call("horse", HID),
+        ]
+        rows = read_history(path)
+        assert list(rows) == [(tomorrow, "0000"), (tomorrow, "0830")]
+        assert rows[tomorrow, "0000"]["win"][0].as_py()[0]["odds"] == value
+        assert rows[tomorrow, "0830"]["win"][0].as_py()[0]["odds"] == 2.5
+
+
+def test_weekly_unpublished_odds_do_not_block_other_races_or_horse(tmp_path, client):
+    ids = [f"20251229060508{n:02}" for n in range(1, 6)]
+    client.race_list.side_effect = [[], ids] + [[]] * 6
+    empty = prices(ids[1])
+    empty["win"] = []
+    client.load.side_effect = [
+        *(card(rid) for rid in ids),
+        ks.DataNotFoundError("odds", ids[0], "not for sale"),
+        empty,
+        prices(ids[2], None),
+        prices(ids[3], time(9, 15)),
+        prices(ids[4]),
+        ({"horse_id": HID}, []),
+    ]
+    jobs.weekly(tmp_path)
+    assert list(read_history(history_path(tmp_path, ids[0]))) == [(ids[4], "0000")]
+    assert client.load.call_args_list[-1] == call("horse", HID)
+
+
+def test_weekly_partial_odds_failure_is_reported_after_horses(tmp_path, client):
+    a, b = "2025122906050801", "2025122906050802"
+    client.race_list.side_effect = [[], [a, b]] + [[]] * 6
+    client.load.side_effect = [
+        card(a),
+        card(b),
+        ks.FetchError("offline"),
+        prices(b),
+        ({"horse_id": HID}, []),
+    ]
+    with pytest.raises(RuntimeError, match=a):
+        jobs.weekly(tmp_path)
+    assert list(read_history(history_path(tmp_path, b))) == [(b, "0000")]
+    assert client.load.call_args_list[-1] == call("horse", HID)

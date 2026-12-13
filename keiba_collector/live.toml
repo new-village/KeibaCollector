@@ -2,6 +2,6 @@
 start_time = "08:30"
 end_time = "17:00"
 entry_minutes_before = [50]
-odds_minutes_before = [30, 10, 5, 4, 2, 1]
-# Re-read the race card to detect schedule changes and withdrawals.
-check_minutes_before = [32, 12, 3]
+odds_minutes_before = [60, 30, 10, 5, 4, 2, 1]
+# The 50-minute check reuses the entry update above.
+check_minutes_before = [50, 30, 10]
