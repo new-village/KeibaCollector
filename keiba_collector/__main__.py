@@ -2,6 +2,7 @@ import argparse
 import logging
 import os
 import re
+from datetime import timedelta
 from pathlib import Path
 
 
@@ -18,7 +19,15 @@ def main():
     parser = argparse.ArgumentParser(prog="keiba-collector")
     commands = parser.add_subparsers(required=True, dest="command")
     history = commands.add_parser("history", help="Collect results, odds, then horses")
-    history.add_argument("year", metavar="YYYY", type=numeric("[1-9][0-9]{3}", "YYYY"))
+    period = history.add_mutually_exclusive_group(required=True)
+    period.add_argument(
+        "year", nargs="?", metavar="YYYY", type=numeric("[1-9][0-9]{3}", "YYYY")
+    )
+    period.add_argument(
+        "--previous-month",
+        action="store_true",
+        help="Collect the previous calendar month in Japan",
+    )
     history.add_argument(
         "month", metavar="MM", nargs="?", type=numeric("0[1-9]|1[0-2]", "01-12")
     )
@@ -55,9 +64,15 @@ def main():
     from . import jobs
 
     if args.command == "history":
-        jobs.history(
-            args.data_dir, int(args.year), int(args.month) if args.month else None
-        )
+        if args.previous_month:
+            if args.month is not None:
+                history.error("--previous-month cannot be combined with MM")
+            last = jobs.today().replace(day=1) - timedelta(days=1)
+            jobs.history(args.data_dir, last.year, last.month)
+        else:
+            jobs.history(
+                args.data_dir, int(args.year), int(args.month) if args.month else None
+            )
     elif args.command == "weekly":
         jobs.weekly(args.data_dir)
     elif args.command == "entry":

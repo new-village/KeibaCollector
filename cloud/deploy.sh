@@ -9,15 +9,16 @@ common=(--project="$PROJECT_ID" --region="$region" --image="$image" --quiet
         --set-env-vars=DATA_DIR=/data --clear-volumes --clear-volume-mounts
         --add-volume-mount=volume=data,mount-path=/data)
 for job in history weekly entry odds; do
+  args=""
   case "$job" in
-    history) timeout=72h ;;
+    history) timeout=72h; args=--previous-month ;;
     weekly) timeout=4h ;;
     *) timeout=10m ;;
   esac
   gcloud run jobs deploy "$name-$job" "${common[@]}" \
     --service-account="$name-job@$PROJECT_ID.iam.gserviceaccount.com" \
     --add-volume="$volume" --command="python,-m,keiba_collector,$job" \
-    --tasks=1 --parallelism=1 --task-timeout="$timeout" --max-retries=0 --memory=2Gi --cpu=1
+    --args="$args" --tasks=1 --parallelism=1 --task-timeout="$timeout" --max-retries=0 --memory=2Gi --cpu=1
 done
 
 if [[ "${JOBS_ONLY:-0}" == 1 ]]; then

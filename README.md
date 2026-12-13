@@ -8,15 +8,26 @@ KeibaCollector は、[KeibaScraper 4.0.3](https://github.com/new-village/KeibaSc
 
 | 処理 | Cloud Run Job | 引数 | 取得する API と順序 |
 |---|---|---|---|
-| 過去データ取得 | `keiba-collector-history` | `YYYY` または `YYYY,MM` | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
+| 過去データ取得 | `keiba-collector-history` | `YYYY`、`YYYY,MM` または `--previous-month` | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
 | 今後1週間の出馬表取得 | `keiba-collector-weekly` | なし | 公開済みの全対象レースの `entry` を処理した後に `horse` |
 | 出馬表更新 | `keiba-collector-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
 | オッズ取得 | `keiba-collector-odds` | `RACE_ID` | 指定した1レースの `odds` のみ。全8券種を1時点分 |
 
 - `history` の対象は日本時間の昨日までです。年は4桁、月は `01`〜`12` で指定します。月を省略すると年単位で処理します。複数年は1年ずつ順に実行します。
-- `weekly` は起動日の日本時間で今日から7日後まで、両端を含む8日分の開催日を調べます。未掲載の出馬表はスキップします。定期実行は設定していません。
+- `weekly` は起動日の日本時間で今日から7日後まで、両端を含む8日分の開催日を調べます。未掲載の出馬表はスキップします。
 - `history` と `weekly` は、対象レースの馬IDを重複排除して1頭につき1回だけ `horse` を呼びます。過去走に登場する馬を再帰的に取得することはありません。
 - `RACE_ID` は16桁のレースIDです。出馬表の更新には掲載中のレースを指定します。
+
+## 定期実行
+
+Cloud Scheduler から次の2ジョブを日本時間（`Asia/Tokyo`）で起動します。
+
+| ジョブ | 実行日時 | 対象 |
+|---|---|---|
+| `history` | 毎月2日 00:00 | 前月の1か月分。1月2日は前年12月分 |
+| `weekly` | 毎週金曜・土曜 20:00 | 起動日から7日後までの公開済み出馬表と競走馬 |
+
+Cloud Run の `history` は引数を上書きしない場合に `--previous-month` で起動します。ローカルで同じ期間を指定するには `python -m keiba_collector history --previous-month` を使います。`entry` と `odds` の自動実行は設定していません。
 
 ## APIと保存先のマージマトリックス
 

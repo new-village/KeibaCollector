@@ -106,6 +106,9 @@ def test_history_preserves_complete_and_adds_other_starts(
         ["collect"],
         ["ingest", "entry", RID],
         ["history"],
+        ["history", "--previous-month", "2025"],
+        ["history", "2025", "06", "--previous-month"],
+        ["history", "--previous-month", "06"],
         ["history", "25"],
         ["history", "2025", "6"],
         ["history", "2025", "13"],
@@ -120,3 +123,23 @@ def test_invalid_cli(monkeypatch, client, args):
         main()
     assert exc.value.code == 2
     client.load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "day,args,expected",
+    [
+        (date(2027, 1, 2), ["--previous-month"], (2026, 12)),
+        (date(2024, 3, 2), ["--previous-month"], (2024, 2)),
+        (date(2026, 12, 2), ["--previous-month"], (2026, 11)),
+        (date(2026, 12, 2), ["2025"], (2025, None)),
+        (date(2026, 12, 2), ["2025", "06"], (2025, 6)),
+    ],
+)
+def test_history_period(monkeypatch, tmp_path, day, args, expected):
+    run = MagicMock()
+    monkeypatch.setattr(jobs, "history", run)
+    monkeypatch.setattr(jobs, "today", lambda: day)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["keiba_collector", "history", *args])
+    main()
+    run.assert_called_once_with(tmp_path, *expected)

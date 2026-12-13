@@ -11,7 +11,7 @@ export PROJECT_ID="$(gcloud config get-value project)"
 export GITHUB_REPOSITORY="new-village/KeibaCollector"  # フォーク時は変更
 export REPOSITORY_ID="$(curl -fsS "https://api.github.com/repos/$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 gcloud services enable --project="$PROJECT_ID" run.googleapis.com artifactregistry.googleapis.com \
-  storage.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com
+  storage.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudscheduler.googleapis.com
 ./cloud/setup.sh
 ```
 
@@ -30,6 +30,19 @@ export PROJECT_ID="$(gcloud config get-value project)"
 
 [一覧](../README.md#ジョブ一覧) の4つの Job と認証必須の Service `keiba-collector-api` を更新します。Job だけの更新は `JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"` で行えます。バケット `gs://$PROJECT_ID-keiba-collector` を [Cloud Storage FUSE](https://cloud.google.com/run/docs/configuring/jobs/cloud-storage-volume-mounts) で /data にマウントします。Job は書き込み可能、Service は読み取り専用です。
 
+## 定期実行の設定
+
+初回のデプロイ後、または時刻の変更時に以下を実行します。既存プロジェクトでは Cloud Scheduler API を有効にしておきます。
+
+```bash
+./cloud/schedule.sh
+gcloud scheduler jobs list --project="$PROJECT_ID" --location=asia-northeast1
+```
+
+[定期実行](../README.md#定期実行) の2件を作成または更新します。専用サービスアカウント `keiba-collector-scheduler` に、対象2ジョブの `roles/run.invoker` を付与します。Cloud Scheduler は OAuth で Cloud Run の実行 API を呼びます。年月は `history` の既定引数 `--previous-month` により起動時に日本時間で計算します。手動で `--args=2025,06` のように指定すると既定引数を上書きできます。
+
+Scheduler の成功は起動リクエストの受理を示します。収集の成否は Cloud Run の実行履歴で確認してください。重複起動のリスクを減らすため、Scheduler の失敗時の再試行は0回です。同じ時間帯の手動実行は避けてください。
+
 ## 動作確認
 
 各ジョブはコマンドを固定し、[実行時の引数](https://cloud.google.com/run/docs/execute/jobs) には対象期間やレースIDだけを渡します。次の例では収集せずに起動を確認できます。
@@ -43,4 +56,4 @@ URL=$(gcloud run services describe keiba-collector-api --project="$PROJECT_ID" \
 curl -fsS -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/health"
 ```
 
-[収集ジョブの実行例](../README.md#cloud-run-での実行) を参照してください。タイムアウトは過去データ取得が72時間、週間出馬表が4時間、個別の出馬表・オッズが各10分です。自動リトライと定期実行は設定しません。実行時間、ストレージ、イメージ保管などに料金が発生する場合があります。
+[収集ジョブの実行例](../README.md#cloud-run-での実行) を参照してください。タイムアウトは過去データ取得が72時間、週間出馬表が4時間、個別の出馬表・オッズが各10分です。Cloud Run タスクの自動リトライは無効です。実行時間、ストレージ、イメージ保管などに料金が発生する場合があります。
