@@ -221,3 +221,20 @@ def test_weekly_partial_odds_failure_is_reported_after_horses(tmp_path, client):
         jobs.weekly(tmp_path)
     assert list(read_history(history_path(tmp_path, b))) == [(b, "0000")]
     assert client.load.call_args_list[-1] == call("horse", HID)
+
+
+def test_weekly_preserves_completed_race_and_updates_remaining_entries(
+    tmp_path, client
+):
+    finished, upcoming = "2025122806050801", "2025122806050802"
+    client.load.return_value = (
+        {"race_id": finished},
+        [{"race_id": finished, "horse_id": HID, "rank": 1}],
+    )
+    jobs.store_entities(tmp_path, client, "result", [finished])
+    client.race_list.side_effect = [[finished, upcoming]] + [[]] * 7
+    client.load.side_effect = [card(finished), card(upcoming), ({"horse_id": HID}, [])]
+    jobs.weekly(tmp_path)
+    path = partition(tmp_path, 2025, 12)
+    assert read_rows(path)[finished]["runners"][0].as_py()[0]["rank"] == 1
+    assert summary(path)["pending_results"] == [upcoming]
