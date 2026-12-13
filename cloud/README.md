@@ -28,19 +28,19 @@ export PROJECT_ID="$(gcloud config get-value project)"
 ./cloud/deploy.sh "$(git rev-parse HEAD)"
 ```
 
-対象は専用の Job `keiba-analyzer` と認証必須の Service `keiba-analyzer-api` です。スクリプトはこの2リソースのボリューム・環境変数を設定し直します。バケット `gs://$PROJECT_ID-keiba-analyzer` を [Cloud Storage FUSE](https://cloud.google.com/run/docs/configuring/jobs/cloud-storage-volume-mounts) で /data にマウントします。Job は書き込み可能、Service は読み取り専用です。バケット上で同じ月への同時書き込みは避けてください。
+[一覧](../README.md#ジョブ一覧) の4つの Job と認証必須の Service `keiba-analyzer-api` を更新します。Job だけの更新は `JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"` で行えます。バケット `gs://$PROJECT_ID-keiba-analyzer` を [Cloud Storage FUSE](https://cloud.google.com/run/docs/configuring/jobs/cloud-storage-volume-mounts) で /data にマウントします。Job は書き込み可能、Service は読み取り専用です。
 
 ## 動作確認
 
-ジョブは実行時に [引数を上書き](https://cloud.google.com/run/docs/execute/jobs) します。引数なしの起動では年が未指定のためエラーになります。
+各ジョブはコマンドを固定し、[実行時の引数](https://cloud.google.com/run/docs/execute/jobs) には対象期間やレースIDだけを渡します。次の例では収集せずに起動を確認できます。
 
 ```bash
-gcloud run jobs execute keiba-analyzer --project="$PROJECT_ID" --region=asia-northeast1 \
-  --args=collect,--year,2025,--month,6,--limit,1 --wait
-gcloud storage ls --recursive "gs://$PROJECT_ID-keiba-analyzer/results/"
+for job in history weekly entry odds; do
+  gcloud run jobs execute "keiba-analyzer-$job" --project="$PROJECT_ID" --region=asia-northeast1 --args=--help --wait
+done
 URL=$(gcloud run services describe keiba-analyzer-api --project="$PROJECT_ID" \
   --region=asia-northeast1 --format='value(status.url)')
-curl -fsS -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/results/2025"
+curl -fsS -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/health"
 ```
 
-同じ年・月を件数制限なしで再実行すれば、保存済みの分を再利用して残りを収集できます。実行時間、ストレージ、イメージ保管などに料金が発生する場合があります。定期実行は設定しません。
+[収集ジョブの実行例](../README.md#cloud-run-での実行) を参照してください。タイムアウトは過去データ取得が72時間、週間出馬表が4時間、個別の出馬表・オッズが各10分です。自動リトライと定期実行は設定しません。実行時間、ストレージ、イメージ保管などに料金が発生する場合があります。

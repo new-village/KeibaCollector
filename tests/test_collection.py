@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
 
-from keiba_analyzer import collect as batch
+from keiba_analyzer import jobs as batch
 from keiba_analyzer.api import create_app
 from keiba_analyzer.storage import partition, summary
 
@@ -15,6 +15,7 @@ from keiba_analyzer.storage import partition, summary
 class Fake:
     def __init__(self):
         self.calls = []
+        self.events = []
         self.failure = None
 
     def race_list(self, year, month):
@@ -22,6 +23,9 @@ class Fake:
         return [prefix + "01", prefix + "02", prefix + "01"]
 
     def load(self, kind, rid):
+        self.events.append((kind, rid))
+        if kind == "horse":
+            return {"horse_id": rid}, []
         if kind == "odds":
             if getattr(self, "no_odds", False):
                 raise ks.DataNotFoundError("odds", rid, "unavailable")
@@ -57,8 +61,14 @@ def client(monkeypatch):
 
 
 def test_years_and_api(tmp_path, client):
-    batch.collect(tmp_path, [2024, 2025, 2025], None, False)
-    batch.collect(tmp_path, [2024, 2025], None, False)
+    for year in (2024, 2025, 2024, 2025):
+        client.events.clear()
+        batch.history(tmp_path, year)
+        assert [kind for kind, _ in client.events] in (
+            ["result", "odds"] * 24 + ["horse"],
+            ["horse"],
+        )
+        assert client.events[-1] == ("horse", "0000000001")
     assert len(client.calls) == 48
     table = ds.dataset(
         tmp_path / "results", format="parquet", partitioning="hive"
@@ -77,33 +87,34 @@ def test_years_and_api(tmp_path, client):
 
 
 def test_cutoff(tmp_path, client):
-    batch.collect(tmp_path, [2026], None, False)
+    batch.history(tmp_path, 2026)
     assert len(client.calls) == 4
     assert not partition(tmp_path, 2026, 3).exists()
     with pytest.raises(ValueError):
-        batch.collect(tmp_path, [2027], None, False)
+        batch.history(tmp_path, 2027)
 
 
 def test_partial_retry(tmp_path, client):
     client.failure = ks.DataNotFoundError("result", "id", "unpublished")
-    batch.collect(tmp_path, [2025], [2], False)
+    batch.history(tmp_path, 2025, 2)
     path = partition(tmp_path, 2025, 2)
     assert summary(path)["missing"] == [client.calls[-1]]
     client.failure = None
-    batch.collect(tmp_path, [2025], [2], False)
+    batch.history(tmp_path, 2025, 2)
     assert len(client.calls) == 3
     assert summary(path)["races"] == 2
     assert not summary(path)["missing"]
 
 
 @pytest.mark.parametrize("error", [ks.FetchError("offline"), ks.ParseError("invalid")])
-def test_failed_refresh(tmp_path, client, error):
-    batch.collect(tmp_path, [2025], [1], False)
+def test_failed_retry(tmp_path, client, error):
+    client.failure = ks.DataNotFoundError("result", "id", "unpublished")
+    batch.history(tmp_path, 2025, 1)
     path = partition(tmp_path, 2025, 1)
     before = path.read_bytes()
     client.failure = error
     with pytest.raises(type(error)):
-        batch.collect(tmp_path, [2025], [1], True)
+        batch.history(tmp_path, 2025, 1)
     assert path.read_bytes() == before
 
 
@@ -113,19 +124,18 @@ def test_failed_write(tmp_path, client, monkeypatch):
 
     monkeypatch.setattr(pq, "write_table", fail)
     with pytest.raises(OSError):
-        batch.collect(tmp_path, [2025], [1], False)
+        batch.history(tmp_path, 2025, 1)
     assert not list(tmp_path.rglob("*.parquet"))
     assert not list(tmp_path.rglob(".upload-*"))
 
 
-def test_odds_retry_and_limit(tmp_path, client):
+def test_odds_retry(tmp_path, client):
     client.no_odds = True
-    batch.collect(tmp_path, [2025], [6], False, 1)
+    batch.history(tmp_path, 2025, 6)
     path = partition(tmp_path, 2025, 6)
     assert summary(path)["missing_odds"] == client.calls
-    assert not summary(path)["closed"]
     client.no_odds = False
-    batch.collect(tmp_path, [2025], [6], False)
+    batch.history(tmp_path, 2025, 6)
     assert summary(path)["closed"]
     assert summary(path)["missing_odds"] == []
     assert summary(path)["races"] == len(client.calls) == 2

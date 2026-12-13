@@ -1,11 +1,13 @@
 import logging
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from itertools import batched
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import keibascraper as ks
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from .merge import apply_race, with_column
 from .odds import fetch_odds, ingest_odds, save_history
@@ -40,39 +42,41 @@ def save_month(path, rows, info, pending):
     )
 
 
-def ingest(root: Path, source: str, entity_ids: list[str]):
-    """Fetch selected IDs and rewrite each affected month at most once."""
-    if source == "odds":
-        with ks.Client() as client:
-            ingest_odds(root, client, entity_ids)
-        return
-    if source not in {"entry", "horse", "result"}:
-        raise ValueError(source)
+def store_entities(root, client, source, entity_ids, *, skip_unpublished=False):
+    """Fetch keyed race cards or horse starts and group updates by month."""
     months = defaultdict(list)
     profiles = []
-    with ks.Client() as client:
-        for entity_id in dict.fromkeys(entity_ids):
-            if source == "horse":
-                profile, history = client.load("horse", entity_id)
-                if not entity_id or profile["horse_id"] != entity_id:
-                    raise ValueError(f"Inconsistent horse: {entity_id}")
-                profiles.append(profile)
-                for race, runner in history:
-                    if runner["horse_id"] != entity_id:
-                        raise ValueError(f"Inconsistent horse history: {entity_id}")
-                    if not race["race_id"]:
-                        logger.warning(
-                            "Skipping history without race_id: horse=%s date=%s",
-                            entity_id,
-                            race.get("race_date"),
-                        )
-                        continue
-                    months[race["race_id"][:6]].append((race, [runner]))
-            else:
-                race, runners = client.load(source, entity_id)
-                if race["race_id"] != entity_id:
-                    raise ValueError(f"Inconsistent {source}: {entity_id}")
-                months[entity_id[:6]].append((race, runners))
+    horse_ids = set()
+    for entity_id in dict.fromkeys(entity_ids):
+        try:
+            data = client.load(source, entity_id)
+        except ks.DataNotFoundError:
+            if not skip_unpublished:
+                raise
+            logger.warning("Unavailable %s %s", source, entity_id)
+            continue
+        if source == "horse":
+            profile, starts = data
+            if not entity_id or profile["horse_id"] != entity_id:
+                raise ValueError(f"Inconsistent horse: {entity_id}")
+            profiles.append(profile)
+            for race, runner in starts:
+                if runner["horse_id"] != entity_id:
+                    raise ValueError(f"Inconsistent horse history: {entity_id}")
+                if not race["race_id"]:
+                    logger.warning(
+                        "Skipping history without race_id: horse=%s date=%s",
+                        entity_id,
+                        race.get("race_date"),
+                    )
+                    continue
+                months[race["race_id"][:6]].append((race, [runner]))
+        else:
+            race, runners = data
+            if race["race_id"] != entity_id:
+                raise ValueError(f"Inconsistent {source}: {entity_id}")
+            months[entity_id[:6]].append((race, runners))
+            horse_ids.update(r["horse_id"] for r in runners if r.get("horse_id"))
 
     for ym, records in months.items():
         year, month = int(ym[:4]), int(ym[4:])
@@ -87,8 +91,23 @@ def ingest(root: Path, source: str, entity_ids: list[str]):
         rows = {}
         if path.exists():
             info = summary(path)
-            rows = read_rows(path)
         pending = set(info.get("pending_results", []))
+        if path.exists():
+            if source == "horse":
+                # Read only the key column before loading a month of nested odds.
+                with pq.ParquetFile(path) as file:
+                    complete = (
+                        set(file.read(columns=["race_id"])["race_id"].to_pylist())
+                        - pending
+                    )
+                records = [
+                    (race, runners)
+                    for race, runners in records
+                    if race["race_id"] not in complete
+                ]
+                if not records:
+                    continue
+            rows = read_rows(path)
         for race, runners in records:
             rid = race["race_id"]
             if rid not in rows:
@@ -104,6 +123,13 @@ def ingest(root: Path, source: str, entity_ids: list[str]):
         save_month(path, rows, info, pending)
     if profiles:
         replace_horses(root, profiles)
+    return horse_ids
+
+
+def fetch_horses(root, client, ids):
+    logger.info("Collecting %d distinct horses", len(ids))
+    for group in batched(sorted(ids), 500):
+        store_entities(root, client, "horse", group, skip_unpublished=True)
 
 
 def collect_month(
@@ -112,8 +138,6 @@ def collect_month(
     year: int,
     month: int,
     cutoff: date,
-    refresh: bool,
-    limit: int | None,
 ):
     path = partition(root, year, month)
     final_month = (year, month) < (cutoff.year, cutoff.month)
@@ -123,14 +147,20 @@ def collect_month(
         info = summary(path)
         pending = set(info.get("pending_results", []))
         if (
-            not refresh
-            and info["closed"]
+            info["closed"]
             and not pending
             and not info["missing"]
             and not info["missing_odds"]
         ):
             logger.info("Already complete %s", path)
-            return
+            with pq.ParquetFile(path) as file:
+                runners = file.read(columns=["runners"])["runners"]
+                return {
+                    hid
+                    for chunk in runners.chunks
+                    for hid in chunk.values.field("horse_id").to_pylist()
+                    if hid
+                }
         rows = read_rows(path)
 
     ids = sorted(set(client.race_list(year, month)))
@@ -140,20 +170,15 @@ def collect_month(
     if rows.keys() - pending - set(ids):
         raise ValueError(f"Calendar lost previously saved races: {path}")
 
-    if limit and len(ids) > limit:
-        ids = ids[:limit]
-        final_month = False
     observations = []
     missing = []
     logger.info("%04d-%02d candidates=%d", year, month, len(ids))
     for index, rid in enumerate(ids, 1):
         has_result = rid in rows and rid not in pending
-        if refresh or not has_result:
+        if not has_result:
             try:
                 race, runners = client.load("result", rid)
             except ks.DataNotFoundError:
-                if has_result:
-                    raise
                 logger.warning("Result unavailable %s", rid)
                 missing.append(rid)
                 continue
@@ -161,13 +186,11 @@ def collect_month(
                 raise ValueError(f"Inconsistent result: {rid}")
             apply_race(rows, "result", race, runners)
             pending.discard(rid)
-        if not refresh and rows[rid]["odds"][0].is_valid:
+        if rows[rid]["odds"][0].is_valid:
             continue
         try:
             snapshot = fetch_odds(client, rid)
         except ks.DataNotFoundError:
-            if rows[rid]["odds"][0].is_valid:
-                raise
             logger.warning("Odds unavailable %s", rid)
             continue
         if snapshot is None:
@@ -184,7 +207,7 @@ def collect_month(
     if not set(ids) - set(missing):
         if final_month or ids:
             raise ValueError(f"No results for {year}-{month:02}")
-        return
+        return set()
     info = {
         "year": year,
         "month": month,
@@ -194,24 +217,51 @@ def collect_month(
     }
     save_history(root, observations)
     save_month(path, rows, info, pending)
+    return {
+        hid
+        for rid in set(ids) - set(missing)
+        for hid in rows[rid]["runners"][0].values.field("horse_id").to_pylist()
+        if hid
+    }
 
 
-def collect(
-    root: Path,
-    years: list[int],
-    months: list[int] | None,
-    refresh: bool,
-    limit: int | None = None,
-):
-    if limit is not None and (
-        limit < 1 or len(years) != 1 or not months or len(months) != 1
-    ):
-        raise ValueError("--limit requires one year, one month and a positive count")
+def history(root: Path, year: int, month: int | None = None):
     cutoff = today()
-    if any(not 1000 <= y <= cutoff.year for y in years):
-        raise ValueError("Specify a four-digit year up to the current year (JST)")
+    if (year, month or 1) > (cutoff.year, cutoff.month):
+        raise ValueError("Specify a past or current period (JST)")
+    months = (
+        [month]
+        if month is not None
+        else range(1, 1 + (cutoff.month if year == cutoff.year else 12))
+    )
     with ks.Client() as client:
-        for year in sorted(set(years)):
-            for month in sorted(set(months or range(1, 13))):
-                if (year, month) <= (cutoff.year, cutoff.month):
-                    collect_month(client, root, year, month, cutoff, refresh, limit)
+        horse_ids = set()
+        for target in months:
+            horse_ids.update(collect_month(client, root, year, target, cutoff))
+        fetch_horses(root, client, horse_ids)
+
+
+def weekly(root: Path):
+    start = today()
+    with ks.Client() as client:
+        ids = set()
+        for offset in range(8):
+            day = start + timedelta(days=offset)
+            for rid in client.race_list(day.year, day.month, day.day):
+                if len(rid) != 16 or not rid.startswith(day.strftime("%Y%m%d")):
+                    raise ValueError(f"Invalid race list for {day}")
+                ids.add(rid)
+        horse_ids = store_entities(
+            root, client, "entry", sorted(ids), skip_unpublished=True
+        )
+        fetch_horses(root, client, horse_ids)
+
+
+def entry(root: Path, race_id: str):
+    with ks.Client() as client:
+        store_entities(root, client, "entry", [race_id])
+
+
+def odds(root: Path, race_id: str):
+    with ks.Client() as client:
+        ingest_odds(root, client, [race_id])

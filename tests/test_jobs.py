@@ -1,0 +1,122 @@
+from datetime import date, time, timedelta
+from unittest.mock import MagicMock, call
+
+import keibascraper as ks
+import pyarrow.parquet as pq
+import pytest
+
+from keiba_analyzer import jobs
+from keiba_analyzer.__main__ import main
+from keiba_analyzer.storage import MARKETS, partition, read_rows, summary
+
+HID = "2022100001"
+RID = "2025060105021201"
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    fake = MagicMock()
+    monkeypatch.setattr(ks, "Client", lambda: fake)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(jobs, "today", lambda: date(2025, 12, 28))
+    return fake.__enter__.return_value
+
+
+def card(rid):
+    return {"race_id": rid}, [{"horse_id": HID, "race_id": rid}]
+
+
+def test_weekly_jst_cross_year(monkeypatch, client, tmp_path):
+    start = date(2025, 12, 28)
+    first = "2025122806050801"
+    last = "2026010406010101"
+    client.race_list.side_effect = [[first, first]] + [[]] * 6 + [[last]]
+    client.load.side_effect = [card(first), card(last), ({"horse_id": HID}, [])]
+    monkeypatch.setattr("sys.argv", ["keiba_analyzer", "weekly"])
+    main()
+    days = [start + timedelta(days=n) for n in range(8)]
+    assert client.race_list.call_args_list == [
+        call(d.year, d.month, d.day) for d in days
+    ]
+    assert client.load.call_args_list == [
+        call("entry", first),
+        call("entry", last),
+        call("horse", HID),
+    ]
+    assert summary(partition(tmp_path, 2025, 12))["pending_results"] == [first]
+    assert summary(partition(tmp_path, 2026, 1))["pending_results"] == [last]
+
+
+def test_weekly_empty_or_unpublished(client, tmp_path):
+    client.race_list.return_value = []
+    jobs.weekly(tmp_path)
+    client.load.assert_not_called()
+    rid = "2025122806050801"
+    client.race_list.side_effect = [[rid]] + [[]] * 7
+    client.load.side_effect = ks.DataNotFoundError("entry", rid, "unavailable")
+    jobs.weekly(tmp_path)
+    client.load.assert_called_once_with("entry", rid)
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_history_preserves_complete_and_adds_other_starts(
+    monkeypatch, client, tmp_path
+):
+    other = "2025060805030201"
+    past = "2024120105010101"
+    client.race_list.return_value = [RID]
+    odds = {market: [] for market in MARKETS}
+    odds.update(
+        race_id=RID,
+        source_time=time(10),
+        win=[{"race_id": RID, "odds": 4.5, "numbers": (1,)}],
+    )
+    result = (
+        {"race_id": RID, "weather": "晴"},
+        [{"horse_id": HID, "race_id": RID, "horse_number": 1, "rank": 1}],
+    )
+    profile = (
+        {"horse_id": HID, "owner": "A"},
+        [(card(r)[0], card(r)[1][0]) for r in (RID, other, past)],
+    )
+    client.load.side_effect = [result, odds, profile]
+    monkeypatch.setattr("sys.argv", ["keiba_analyzer", "history", "2025", "06"])
+    main()
+    client.race_list.assert_called_once_with(2025, 6)
+    assert client.load.call_args_list == [
+        call("result", RID),
+        call("odds", RID),
+        call("horse", HID),
+    ]
+    path = partition(tmp_path, 2025, 6)
+    rows = read_rows(path)
+    assert rows[RID]["weather"][0].as_py() == "晴"
+    assert rows[RID]["runners"][0].as_py()[0]["horse_number"] == 1
+    assert rows[other]["runners"][0].as_py()[0]["horse_id"] == HID
+    assert summary(path)["pending_results"] == [other]
+    assert summary(partition(tmp_path, 2024, 12))["pending_results"] == [past]
+    assert pq.read_table(tmp_path / "horses" / "data.parquet")["owner"].to_pylist() == [
+        "A"
+    ]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["collect"],
+        ["ingest", "entry", RID],
+        ["history"],
+        ["history", "25"],
+        ["history", "2025", "6"],
+        ["history", "2025", "13"],
+        ["weekly", RID],
+        ["entry", "bad"],
+        ["odds", RID, RID],
+    ],
+)
+def test_invalid_cli(monkeypatch, client, args):
+    monkeypatch.setattr("sys.argv", ["keiba_analyzer", *args])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    client.load.assert_not_called()

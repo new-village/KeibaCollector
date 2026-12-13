@@ -1,69 +1,85 @@
 # KeibaAnalyzer
 
-[KeibaScraper 4.0.3](https://github.com/new-village/KeibaScraper) で JRA のレース結果、出走馬の成績、払戻、全8券種のオッズを Parquet に保存します。レース結果は月別、オッズの履歴は開催日別です。同じコンテナで年別収集（`collect`）、ID 指定の取り込み（`ingest`）、参照 API（`api`）を実行できます。
+[KeibaScraper 4.0.3](https://github.com/new-village/KeibaScraper) で JRA のデータを収集し、Cloud Storage に Parquet 形式で保存します。4つの Cloud Run Job は同じコンテナイメージを使います。参照用の Cloud Run Service `keiba-analyzer-api` は別に動作します。
 
 ## ジョブ一覧
 
-Cloud Run Job は **`keiba-analyzer` 1件** です。実行ごとに `--args` で処理を選びます。バッチコマンドは `collect` と `ingest` の2つで、`ingest` は取得対象を4種類から選べます。
-
-| 処理 | Cloud Run の引数例 | 取得内容 | 本番（2026年12月13日確認） |
+| 処理 | Cloud Run Job | 引数 | 取得する API と順序 |
 |---|---|---|---|
-| 年・月別の一括収集 | `--args=collect,--year,2025,--month,6` | 日本時間の前日までのレース結果、出走馬、払戻、全8券種のオッズ | 利用可 |
-| 出馬表の取り込み | `--args=ingest,entry,RACE_ID` | 掲載中の出馬表と出走予定馬 | 未反映 |
-| 競走馬の取り込み | `--args=ingest,horse,HORSE_ID` | プロフィール、血統、過去走 | 未反映 |
-| レース結果の取り込み | `--args=ingest,result,RACE_ID` | 指定レースの成績、払戻、返還 | 未反映 |
-| オッズの取り込み | `--args=ingest,odds,RACE_ID` | 全8券種のオッズを1時点分 | 未反映 |
+| 過去データ取得 | `keiba-analyzer-history` | `YYYY` または `YYYY,MM` | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
+| 今後1週間の出馬表取得 | `keiba-analyzer-weekly` | なし | 公開済みの全対象レースの `entry` を処理した後に `horse` |
+| 出馬表更新 | `keiba-analyzer-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
+| オッズ取得 | `keiba-analyzer-odds` | `RACE_ID` | 指定した1レースの `odds` のみ。全8券種を1時点分 |
 
-`collect` は年が必須です。月を省くと年全体が対象になります。`RACE_ID` は16桁、`HORSE_ID` は10桁のIDに置き換えます。
-
-確認時の本番イメージは [15e29e2](https://github.com/new-village/KeibaAnalyzer/commit/15e29e23194d195f65bc9163d2d174dc87b43b61) です。本番の `collect` は月別の結果ファイルにオッズを保存します。`ingest` と日別のオッズ履歴を使うには、[リリース手順](cloud/README.md) に従って対応版をデプロイします。定期実行は未設定です。参照 API は別の Cloud Run Service `keiba-analyzer-api` で動作します。
+- `history` の対象は日本時間の昨日までです。年は4桁、月は `01`〜`12` で指定します。月を省略すると年単位で処理します。複数年は1年ずつ順に実行します。
+- `weekly` は起動日の日本時間で今日から7日後まで、両端を含む8日分の開催日を調べます。未掲載の出馬表はスキップします。定期実行は設定していません。
+- `history` と `weekly` は、対象レースの馬IDを重複排除して1頭につき1回だけ `horse` を呼びます。過去走に登場する馬を再帰的に取得することはありません。
+- `RACE_ID` は16桁のレースIDです。出馬表の更新には掲載中のレースを指定します。
 
 ## APIと保存先のマージマトリックス
 
-**全APIで、受け取ったレコードをキー単位で DELETE → INSERT します。** 同じキーがなければ新規追加、あれば行全体を置換します。— は書き込みなしです。
+**REPLACE** はユニークキー単位の DELETE & INSERT です。未登録なら追加し、登録済みならレコード全体を置換します。項目単位の補完はしません。表の「—」は書き込みなしです。
 
-| KeibaScraper API | races | runners | payouts | odds | horses |
+| KeibaScraper API | races | runners | payouts・refunds | odds | horses |
 |---|---|---|---|---|---|
 | `entry` | REPLACE | REPLACE | — | — | — |
-| `horse` | REPLACE | REPLACE | — | — | REPLACE |
 | `result` | REPLACE | REPLACE | REPLACE | — | — |
+| `horse` | 結果未取得のみ REPLACE | 結果未取得のみ REPLACE | — | — | REPLACE |
 | `odds` | — | — | — | REPLACE | — |
 
-- `races` は `race_id`、`runners` は `race_id + horse_id`、`horses` は `horse_id` で判定します。取得元をキーに含めません。
-- **同じキーは最後に取り込んだ行が残ります。** `result` の後に `entry` や `horse` を取り込むと、着順や馬番などが空欄に戻ることがあります。確定成績が必要なら最後に `ingest result` または対象期間の `collect` を実行してください。
-- `payouts` はレースごとに `result` だけが一覧を置換します。`odds` は `race_id + source_time`（日本時間の4桁 `HHmm`）ごとに全8券種をまとめて置換します。
+**`horse` の過去走は、保存済みの `result` があるレースを丸ごと除外します。** 馬プロフィールは常に更新対象です。対象期間外でも結果未取得の過去走は開催年月のファイルに保存します。後日 `history` で結果を取得するとそのレースの成績が反映されます。
 
-[キーの例外・再実行時の動作・具体例](docs/merge-rules.md)
+## ユニークキー
+
+| 保存対象 | ユニークキー | 置換単位 |
+|---|---|---|
+| `races` | `race_id` | 1レース |
+| `runners` | `race_id + horse_id` | 1レースの1頭。片方の馬IDがない場合のみ馬番で照合 |
+| `payouts`・`refunds` | `race_id` | レースの払戻・返還一覧 |
+| `odds` | `race_id + source_time` | 代表時刻（日本時間の4桁 `HHmm`）ごとの全8券種 |
+| `horses` | `horse_id` | 1頭のプロフィール・血統 |
+
+取得元をキーに含めません。同じレースでも、今回受け取っていない馬の行や別時刻のオッズは保持します。[判定例と例外](docs/merge-rules.md)
+
+## Cloud Run での実行
+
+[初期構築とリリース手順](cloud/README.md) に従ってデプロイします。実行例はそれぞれ独立しています。同じファイルへの同時書き込みを避けるため、実行完了を待ってから次を起動してください。
+
+```bash
+gcloud run jobs execute keiba-analyzer-history --region=asia-northeast1 --args=2025,06 --wait
+gcloud run jobs execute keiba-analyzer-history --region=asia-northeast1 --args=2025 --wait
+gcloud run jobs execute keiba-analyzer-weekly --region=asia-northeast1 --wait
+gcloud run jobs execute keiba-analyzer-entry --region=asia-northeast1 --args="$RACE_ID" --wait
+gcloud run jobs execute keiba-analyzer-odds --region=asia-northeast1 --args="$RACE_ID" --wait
+```
+
+### 再実行と欠損
+
+- `history` は保存済みの結果と月別オッズを再利用します。処理済みの月も馬IDを読み出すため、馬の取得中に停止した場合は同じ引数でやり直せます。馬プロフィールは再取得します。
+- 月別ファイルの `pending_results` は出馬表や過去走だけがあるレース、`missing` は結果未掲載、`missing_odds` は結果取得済みで月別オッズがないレースです。次回の対象期間に含まれる場合に再試行します。`closed` は過去月の処理を終えたことを示し、欠損の有無は別に確認します。
+- 取得できない馬プロフィールは警告を記録してスキップします。通信・解析エラーや過去月の結果が全件ない場合は異常終了します。保存はファイル単位です。JRA の利用条件を確認し、KeibaScraper の既定のアクセス間隔を守ってください。
 
 ## ローカル実行
 
-Python 3.13 を使用します。初回は1レースで動作確認できます。
+Python 3.13 を使用します。Cloud Run と同じ4つの処理をサブコマンドで選択します。
 
 ```bash
 python3.13 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
 python -m pytest -q
-python -m keiba_analyzer collect --year 2025 --month 6 --limit 1
+python -m keiba_analyzer history 2025 06
+python -m keiba_analyzer weekly
+python -m keiba_analyzer entry "$RACE_ID"
+python -m keiba_analyzer odds "$RACE_ID"
 python -m keiba_analyzer api
 ```
 
-別の端末で `curl http://localhost:8080/results/2025` を実行すると、収集済みの月ごとの件数と欠損IDが確認できます。ヘルスチェックは `GET /health`、API 仕様は `/docs` です。ローカルでは認証を行いません。
-
-### ID を指定して取り込む
-
-`ingest` は指定した API だけを呼び出します。ID は空白区切りで複数指定できます。`entry` は掲載中のレースIDに置き換えてください。
-
-```bash
-python -m keiba_analyzer ingest entry "$RACE_ID"
-python -m keiba_analyzer ingest horse 2022105102
-python -m keiba_analyzer ingest result 2025060105021201
-python -m keiba_analyzer ingest odds 2025060105021201
-```
+別の端末で `curl http://localhost:8080/results/2025` を実行すると、月ごとの件数と欠損IDが確認できます。ヘルスチェックは `GET /health`、API 仕様は `/docs` です。ローカルでは認証を行いません。
 
 ### オッズを時系列で保存する
 
-`ingest odds` は1回につき、指定した各レースの現時点のオッズを取得します。出馬表や結果の先行登録は不要です。発売中に同じレースIDで繰り返し実行すると履歴が増えます。過去の発走前オッズを遡って取得することはできません。
+`odds` は1回につき、指定した各レースの現時点のオッズを取得します。出馬表や結果の先行登録は不要です。発売中に同じレースIDで繰り返し実行すると履歴が増えます。過去の発走前オッズを遡って取得することはできません。
 
 同じレースを前日から追うと、前日以前のオッズは最後に取得した1回分、当日のオッズは更新時刻ごとに1回分が残ります。次は発走時刻が9時40分の場合です。
 
@@ -77,31 +93,6 @@ python -m keiba_analyzer ingest odds 2025060105021201
 
 キーには KeibaScraper の `OddsData["source_time"]` を使います。発走時刻は最終値を並べるための時刻です。実際に取得した日時は `collected_at` で確認できます。代表時刻が不明な場合や全券種が空の場合は履歴を追加しません。発走直前と最終値のキーが同じ場合は、後から取得した内容が残ります。
 
-## Google Cloud
-
-初期構築とリリース手順は [cloud/README.md](cloud/README.md) を参照してください。デプロイ後、年を指定してジョブを起動します。
-
-```bash
-gcloud run jobs execute keiba-analyzer --region=asia-northeast1 \
-  --args=collect,--year,2025
-```
-
-オッズだけを1回取得する場合は次のように実行します。定期実行は設定されません。
-
-```bash
-gcloud run jobs execute keiba-analyzer --region=asia-northeast1 \
-  --args=ingest,odds,2025060105021201
-```
-
-以下は `collect` の動作です。
-
-- 複数年を順に処理する場合は `--args=collect,--year,2024,--year,2025` を指定します。大量取得は時間がかかるため、24時間のタスク上限を考慮して年ごとに分けることを推奨します。
-- `--month,6` で対象月を限定できます。`--limit,1` は単一年・単一月の先頭1候補を試すための指定です。
-- 実行開始時の日本時間で前日までが対象です。当日・未来のレースは取得しません。KeibaScraper の既定のアクセス間隔と再試行を使用します。JRA の利用条件を確認し、複数ジョブを同時実行しないでください。
-- 再実行すると完了した過去月をスキップし、当月・件数制限した月・欠損のある月では保存済みの結果を再利用します。`entry`・`horse` で置換したレースは `pending_results` に入り、対象になった時点で結果を再取得します。訂正反映などで取り直すには `--refresh` を追加します。
-- 月別候補には未掲載レースも含まれます。結果未掲載は `missing`、オッズ未掲載は `missing_odds` に記録して次回再試行します。発売のない券種は空配列です。通信・解析エラーや過去月で結果が全件ない場合は異常終了します。月別結果と日別履歴の書き込みはファイル単位です。保存中に失敗した場合は同じ指定で再実行できます。
-- `closed` は過去月を件数制限なしで処理したことを示します。欠損の有無は別途確認してください。
-
 ## データ形式
 
 保存先は `DATA_DIR`（ローカル既定値は `./data`、Cloud Run はバケットをマウントした `/data`）です。`--data-dir` で上書きできます。
@@ -113,7 +104,7 @@ results/year=2024/month=12/results.parquet
 results/year=2025/month=01/results.parquet
 ```
 
-`horses/data.parquet` は1行が1頭のプロフィールです。`results.parquet` は1行が1レースです。16桁の文字列 `race_id` をキーとし、Race の各フィールドに加えて、取得済みの `runners` と券種別の `odds` をネストしています。買い目の `numbers` は枠連だけ枠番で、それ以外は馬番です。複勝とワイドは `odds_min`・`odds_max` を使います。取得したオッズは取得時点のスナップショットです。
+`horses/data.parquet` は1行が1頭のプロフィールです。`results.parquet` は1行が1レースです。16桁の文字列 `race_id` をキーとし、Race の各フィールドに加えて、取得済みの `runners` と券種別の `odds` をネストしています。買い目の `numbers` は枠連だけ枠番で、それ以外は馬番です。複勝とワイドは `odds_min`・`odds_max` を使います。月別の `odds` には `history` で取得した1回分が入ります。`odds` ジョブは日別の履歴だけを更新します。
 
 ```python
 import pyarrow.dataset as ds

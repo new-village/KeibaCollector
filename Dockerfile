@@ -6,4 +6,3 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY keiba_analyzer/ keiba_analyzer/
 USER 65532:65532
 ENTRYPOINT ["python", "-m", "keiba_analyzer"]
-CMD ["api"]

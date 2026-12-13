@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from keiba_analyzer.collect import collect, ingest
+from keiba_analyzer.jobs import collect_month, store_entities, today
 from keiba_analyzer.merge import merge_runners
 from keiba_analyzer.storage import SCHEMA, partition, read_rows, summary
 
@@ -49,7 +49,7 @@ def test_last_write_wins_per_key(tmp_path, client, first):
     client.load.side_effect = fetch
     order = [first, "horse" if first == "entry" else "entry"]
     for source in order:
-        ingest(tmp_path, source, [HID if source == "horse" else RID])
+        store_entities(tmp_path, client, source, [HID if source == "horse" else RID])
     row = load(path)
     assert row["race_name"] == order[-1]
     assert len(row["runners"]) == 2
@@ -61,10 +61,10 @@ def test_last_write_wins_per_key(tmp_path, client, first):
         {"horse_id": HID, "owner": "later"},
         [(race("later"), runner(rank=1))],
     )
-    ingest(tmp_path, "horse", [HID])
+    store_entities(tmp_path, client, "horse", [HID])
     assert load(path)["runners"][0]["rank"] == 1
     client.load.return_value = (race("entry again"), [runner(weight=500)])
-    ingest(tmp_path, "entry", [RID])
+    store_entities(tmp_path, client, "entry", [RID])
     row = load(path)
     assert row["race_name"] == "entry again"
     assert row["runners"][0]["weight"] == 500
@@ -82,7 +82,7 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
         {"race_id": RID, "weather": "晴"},
         [runner(pre_rating=98)],
     )
-    ingest(tmp_path, "entry", [RID])
+    store_entities(tmp_path, client, "entry", [RID])
     client.race_list.return_value = [RID]
     odds = {kind: [] for kind in get_args(ks.BetType)}
     odds.update(race_id=RID, source_time=time(10, 5))
@@ -91,7 +91,7 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
         (race("result"), [runner(rank=1), runner(OTHER, rank=2)]),
         odds,
     ]
-    collect(tmp_path, [2025], [6], False)
+    collect_month(client, tmp_path, 2025, 6, today())
     row = load(path)
     assert row["weather"] is None and row["race_name"] == "result"
     assert row["runners"][0]["pre_rating"] is None
@@ -99,7 +99,7 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
     client.load.side_effect = None
     client.load.return_value = (race("corrected"), [runner(status="失格")])
     for _ in range(2):
-        ingest(tmp_path, "result", [RID])
+        store_entities(tmp_path, client, "result", [RID])
     updated = load(path)
     assert updated["race_name"] == "corrected"
     assert updated["runners"][0]["rank"] is None
@@ -107,7 +107,7 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
     assert updated["runners"][1] == row["runners"][1]
     assert updated["odds"] == row["odds"]
     client.load.return_value = (race("entry"), [runner(rank=1)])
-    ingest(tmp_path, "entry", [RID])
+    store_entities(tmp_path, client, "entry", [RID])
     assert load(path)["race_name"] == "entry"
     assert load(path)["runners"][0]["status"] is None
     assert summary(path)["pending_results"] == [RID]
@@ -123,7 +123,7 @@ def test_history_each_month_and_unkeyed_start(tmp_path, client, caplog):
             (race("unknown", None), runner(rid=None)),
         ],
     )
-    ingest(tmp_path, "horse", [HID])
+    store_entities(tmp_path, client, "horse", [HID])
     assert summary(partition(tmp_path, 2024, 12))["pending_results"] == [other]
     assert summary(partition(tmp_path, 2025, 6))["pending_results"] == [RID]
     assert "without race_id" in caplog.text
@@ -142,7 +142,7 @@ def test_identity_fallback_and_conflict():
 def test_legacy_parquet(tmp_path, client):
     path = partition(tmp_path, 2025, 6)
     client.load.return_value = (race("original"), [runner(rank=1)])
-    ingest(tmp_path, "result", [RID])
+    store_entities(tmp_path, client, "result", [RID])
     with pq.ParquetFile(path) as f:
         table = f.read()
     fields = list(SCHEMA.field("runners").type.value_type)
@@ -157,7 +157,7 @@ def test_legacy_parquet(tmp_path, client):
     assert summary(path)["races"] == 1
     assert load(path)["runners"][0]["rank"] == 1
     client.load.return_value = (race("updated"), [runner(rank=3)])
-    ingest(tmp_path, "result", [RID])
+    store_entities(tmp_path, client, "result", [RID])
     assert pq.read_schema(path).equals(SCHEMA)
     assert load(path)["runners"][0]["rank"] == 3
 
@@ -165,17 +165,17 @@ def test_legacy_parquet(tmp_path, client):
 def test_duplicate_keys_in_one_response_fail_before_publish(tmp_path, client):
     client.load.return_value = (race("entry"), [runner(rank=1), runner(rank=2)])
     with pytest.raises(ValueError, match="Duplicate"):
-        ingest(tmp_path, "entry", [RID])
+        store_entities(tmp_path, client, "entry", [RID])
     assert not partition(tmp_path, 2025, 6).exists()
 
 
-def test_ingest_cli(tmp_path, client, monkeypatch):
+def test_entry_cli(tmp_path, client, monkeypatch):
     from keiba_analyzer.__main__ import main
 
     client.load.return_value = (race("entry"), [runner()])
     monkeypatch.setattr(
         "sys.argv",
-        ["keiba_analyzer", "ingest", "entry", RID, RID, "--data-dir", str(tmp_path)],
+        ["keiba_analyzer", "entry", RID, "--data-dir", str(tmp_path)],
     )
     main()
     client.load.assert_called_once_with("entry", RID)
@@ -199,7 +199,7 @@ def test_overwrite_completed_result_and_restore_with_collect(tmp_path, client, s
     odds["win"] = [{"race_id": RID, "numbers": (1,), "odds": 2.4}]
     client.race_list.return_value = [RID]
     client.load.side_effect = [result, odds]
-    collect(tmp_path, [2025], [6], False)
+    collect_month(client, tmp_path, 2025, 6, today())
     original = load(path)
     assert summary(path)["closed"]
     client.load.side_effect = None
@@ -210,8 +210,15 @@ def test_overwrite_completed_result_and_restore_with_collect(tmp_path, client, s
         client.load.return_value = (race("entry"), [runner()])
         ids = [RID]
     for _ in range(2):
-        ingest(tmp_path, source, ids)
+        store_entities(tmp_path, client, source, ids)
     replaced = load(path)
+    if source == "horse":
+        assert replaced == original
+        assert summary(path)["pending_results"] == []
+        assert pq.read_table(tmp_path / "horses" / "data.parquet")[
+            "horse_id"
+        ].to_pylist() == [HID]
+        return
     assert replaced["race_name"] == source and replaced["weather"] is None
     assert replaced["runners"][0]["rank"] is None
     assert replaced["runners"][0]["horse_number"] is None
@@ -222,10 +229,10 @@ def test_overwrite_completed_result_and_restore_with_collect(tmp_path, client, s
     assert summary(path)["pending_results"] == [RID]
     client.load.reset_mock()
     client.load.return_value = result
-    collect(tmp_path, [2025], [6], False)
+    collect_month(client, tmp_path, 2025, 6, today())
     client.load.assert_called_once_with("result", RID)
     assert load(path) == original
     assert summary(path)["pending_results"] == []
     client.load.return_value = ({**result[0], "payouts": []}, result[1])
-    ingest(tmp_path, "result", [RID])
+    store_entities(tmp_path, client, "result", [RID])
     assert load(path)["payouts"] == []
