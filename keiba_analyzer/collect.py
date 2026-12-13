@@ -5,9 +5,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import keibascraper as ks
+import pyarrow as pa
 
 from .merge import apply_race, with_column
-from .storage import insert_horses, partition, publish, read_rows, summary
+from .odds import fetch_odds, ingest_odds, save_history
+from .storage import MARKETS, insert_horses, partition, publish, read_rows, summary
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,10 @@ def save_month(path, rows, info, pending):
 
 def ingest(root: Path, source: str, entity_ids: list[str]):
     """Fetch selected IDs and rewrite each affected month at most once."""
+    if source == "odds":
+        with ks.Client() as client:
+            ingest_odds(root, client, entity_ids)
+        return
     if source not in {"entry", "horse", "result"}:
         raise ValueError(source)
     months = defaultdict(list)
@@ -138,6 +144,7 @@ def collect_month(
     if limit and len(ids) > limit:
         ids = ids[:limit]
         final_month = False
+    observations = []
     missing = []
     logger.info("%04d-%02d candidates=%d", year, month, len(ids))
     for index, rid in enumerate(ids, 1):
@@ -158,17 +165,20 @@ def collect_month(
         if not refresh and rows[rid]["odds"][0].is_valid:
             continue
         try:
-            odds = client.load("odds", rid)
-            if odds.keys() != ks.OddsData.__required_keys__ or any(
-                quote["race_id"] != rid for quotes in odds.values() for quote in quotes
-            ):
-                raise ValueError(f"Inconsistent odds: {rid}")
+            snapshot = fetch_odds(client, rid)
         except ks.DataNotFoundError:
             if rows[rid]["odds"][0].is_valid:
                 raise
             logger.warning("Odds unavailable %s", rid)
             continue
-        rows[rid] = with_column(rows[rid], "odds", odds)
+        if snapshot is None:
+            continue
+        observations.append(snapshot)
+        # Reuse the same Arrow buffers for the monthly results and the history.
+        markets = pa.StructArray.from_arrays(
+            [snapshot[m].chunk(0) for m in MARKETS], names=MARKETS
+        )
+        rows[rid] = with_column(rows[rid], "odds", pa.chunked_array([markets]))
         if index % 50 == 0:
             logger.info("Collected %d/%d", index, len(ids))
 
@@ -183,6 +193,7 @@ def collect_month(
         "missing": missing,
         "before": cutoff.isoformat(),
     }
+    save_history(root, observations)
     save_month(path, rows, info, pending)
 
 

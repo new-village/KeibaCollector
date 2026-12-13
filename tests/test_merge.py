@@ -1,3 +1,5 @@
+from datetime import time
+from typing import get_args
 from unittest.mock import MagicMock
 
 import keibascraper as ks
@@ -76,7 +78,8 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
     )
     ingest(tmp_path, "entry", [RID])
     client.race_list.return_value = [RID]
-    odds = {kind: [] for kind in ks.OddsData.__required_keys__}
+    odds = {kind: [] for kind in get_args(ks.BetType)}
+    odds.update(race_id=RID, source_time=time(10, 5))
     odds["win"] = [{"race_id": RID, "numbers": (1,), "odds": 2.2}]
     client.load.side_effect = [
         (race("result"), [runner(rank=1), runner(OTHER, rank=2)]),

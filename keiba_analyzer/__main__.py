@@ -17,7 +17,7 @@ def main():
     )
     batch.add_argument("--refresh", action="store_true")
     single = commands.add_parser("ingest", help="Load selected race or horse IDs")
-    single.add_argument("source", choices=("entry", "horse", "result"))
+    single.add_argument("source", choices=("entry", "horse", "result", "odds"))
     single.add_argument("ids", nargs="+")
     api = commands.add_parser("api", help="Serve collection summaries")
     for cmd in (batch, single, api):

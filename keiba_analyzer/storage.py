@@ -32,11 +32,15 @@ def arrow_type(t):
     }[t]
 
 
+# Keep the historical results.parquet layout independent of snapshot metadata.
+MARKETS = get_args(ks.BetType)
 SCHEMA = pa.schema(
     [
         *arrow_type(ks.Race),
         pa.field("runners", pa.list_(arrow_type(ks.Runner))),
-        pa.field("odds", arrow_type(ks.OddsData)),
+        pa.field(
+            "odds", pa.struct([(m, pa.list_(arrow_type(ks.Odds))) for m in MARKETS])
+        ),
     ]
 )
 
