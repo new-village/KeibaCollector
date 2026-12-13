@@ -16,6 +16,30 @@ from .storage import MARKETS, partition, publish, read_rows, replace_horses, sum
 logger = logging.getLogger(__name__)
 
 
+class HistoryFailures:
+    """Keep strings only, so exceptions don't retain entire batches via tracebacks."""
+
+    def __init__(self):
+        self.items = []
+
+    def record(self, api, target, exc):
+        self.items.append((api, target, type(exc).__name__, str(exc)))
+
+    def report(self):
+        if not self.items:
+            return
+        logger.error("history failures=%d", len(self.items))
+        for api, target, kind, reason in self.items:
+            logger.error(
+                "history api=%s target=%s %s: %s",
+                api,
+                target,
+                kind,
+                reason,
+                extra={"fields": {"api": api, "target": target, "error_type": kind}},
+            )
+
+
 def today() -> date:
     return datetime.now(ZoneInfo("Asia/Tokyo")).date()
 
@@ -43,7 +67,14 @@ def save_month(path, rows, info, pending):
 
 
 def store_entities(
-    root, client, source, entity_ids, *, skip_unpublished=False, protect_results=False
+    root,
+    client,
+    source,
+    entity_ids,
+    *,
+    skip_unpublished=False,
+    protect_results=False,
+    failures: HistoryFailures | None = None,
 ):
     """Fetch keyed race cards or horse starts and group updates by month."""
     months = defaultdict(list)
@@ -52,10 +83,13 @@ def store_entities(
     for entity_id in dict.fromkeys(entity_ids):
         try:
             data = client.load(source, entity_id)
-        except ks.DataNotFoundError:
-            if not skip_unpublished:
+        except ks.KeibaScraperError as exc:
+            if failures is not None:
+                failures.record(source, entity_id, exc)
+            elif skip_unpublished and isinstance(exc, ks.DataNotFoundError):
+                logger.warning("Unavailable %s %s", source, entity_id)
+            else:
                 raise
-            logger.warning("Unavailable %s %s", source, entity_id)
             continue
         if source == "horse":
             profile, starts = data
@@ -152,10 +186,12 @@ def save_races(root, months, *, protect_results=False, post_odds=None):
         save_month(path, rows, info, pending)
 
 
-def fetch_horses(root, client, ids):
+def fetch_horses(root, client, ids, *, failures=None):
     logger.info("Collecting %d distinct horses", len(ids))
     for group in batched(sorted(ids), 500):
-        store_entities(root, client, "horse", group, skip_unpublished=True)
+        store_entities(
+            root, client, "horse", group, skip_unpublished=True, failures=failures
+        )
 
 
 def collect_month(
@@ -164,6 +200,7 @@ def collect_month(
     year: int,
     month: int,
     cutoff: date,
+    failures: HistoryFailures,
 ):
     path = partition(root, year, month)
     final_month = (year, month) < (cutoff.year, cutoff.month)
@@ -189,7 +226,11 @@ def collect_month(
                 }
         rows = read_rows(path)
 
-    ids = sorted(set(client.race_list(year, month)))
+    try:
+        ids = sorted(set(client.race_list(year, month)))
+    except ks.KeibaScraperError as exc:
+        failures.record("race_list", f"{year}-{month:02}", exc)
+        return set()
     if any(len(r) != 16 or not r.startswith(f"{year}{month:02}") for r in ids):
         raise ValueError(f"Invalid race list for {year}-{month:02}")
     ids = [r for r in ids if r[:8] < cutoff.strftime("%Y%m%d")]
@@ -204,8 +245,8 @@ def collect_month(
         if not has_result:
             try:
                 race, runners = client.load("result", rid)
-            except ks.DataNotFoundError:
-                logger.warning("Result unavailable %s", rid)
+            except ks.KeibaScraperError as exc:
+                failures.record("result", rid, exc)
                 missing.append(rid)
                 continue
             if race["race_id"] != rid:
@@ -216,8 +257,8 @@ def collect_month(
             continue
         try:
             snapshot = fetch_odds(client, rid)
-        except ks.DataNotFoundError:
-            logger.warning("Odds unavailable %s", rid)
+        except ks.KeibaScraperError as exc:
+            failures.record("odds", rid, exc)
             continue
         if snapshot is None:
             continue
@@ -226,9 +267,10 @@ def collect_month(
         if index % 50 == 0:
             logger.info("Collected %d/%d", index, len(ids))
 
-    if not set(ids) - set(missing):
-        if final_month or ids:
-            raise ValueError(f"No results for {year}-{month:02}")
+    if not ids and final_month:
+        raise ValueError(f"No results for {year}-{month:02}")
+    if len(missing) == len(ids):
+        # No successful results to publish. Leave any existing file intact.
         return set()
     info = {
         "year": year,
@@ -256,11 +298,17 @@ def history(root: Path, year: int, month: int | None = None):
         if month is not None
         else range(1, 1 + (cutoff.month if year == cutoff.year else 12))
     )
-    with ks.Client() as client:
-        horse_ids = set()
-        for target in months:
-            horse_ids.update(collect_month(client, root, year, target, cutoff))
-        fetch_horses(root, client, horse_ids)
+    failures = HistoryFailures()
+    try:
+        with ks.Client() as client:
+            horse_ids = set()
+            for target in months:
+                horse_ids.update(
+                    collect_month(client, root, year, target, cutoff, failures)
+                )
+            fetch_horses(root, client, horse_ids, failures=failures)
+    finally:
+        failures.report()
 
 
 def collect_advance_odds(root, client, ids):

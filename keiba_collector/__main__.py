@@ -1,9 +1,22 @@
 import argparse
+import json
 import logging
 import os
 import re
 from datetime import timedelta
 from pathlib import Path
+
+
+class CloudFormatter(logging.Formatter):
+    def format(self, record):
+        return json.dumps(
+            {
+                "severity": record.levelname,
+                "message": super().format(record),
+                **getattr(record, "fields", {}),
+            },
+            ensure_ascii=False,
+        )
 
 
 def numeric(pattern, label):
@@ -54,7 +67,12 @@ def main():
             "--data-dir", type=Path, default=os.getenv("DATA_DIR", "./data")
         )
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.command == "history" and os.getenv("CLOUD_RUN_JOB"):
+        handler = logging.StreamHandler()
+        handler.setFormatter(CloudFormatter())
+        logging.basicConfig(level=logging.INFO, handlers=[handler])
+    else:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.command == "api":
         import uvicorn
 

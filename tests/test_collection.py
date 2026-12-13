@@ -1,3 +1,5 @@
+import json
+import logging
 from datetime import date, time
 from typing import get_args
 
@@ -8,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from keiba_collector import jobs as batch
+from keiba_collector.__main__ import CloudFormatter
 from keiba_collector.api import create_app
 from keiba_collector.storage import partition, summary
 
@@ -107,15 +110,19 @@ def test_partial_retry(tmp_path, client):
 
 
 @pytest.mark.parametrize("error", [ks.FetchError("offline"), ks.ParseError("invalid")])
-def test_failed_retry(tmp_path, client, error):
+def test_failed_retry(tmp_path, client, error, caplog):
     client.failure = ks.DataNotFoundError("result", "id", "unpublished")
     batch.history(tmp_path, 2025, 1)
     path = partition(tmp_path, 2025, 1)
     before = path.read_bytes()
     client.failure = error
-    with pytest.raises(type(error)):
-        batch.history(tmp_path, 2025, 1)
+    caplog.clear()
+    batch.history(tmp_path, 2025, 1)
     assert path.read_bytes() == before
+    assert caplog.messages == [
+        "history failures=1",
+        f"history api=result target={client.calls[-1]} {type(error).__name__}: {error}",
+    ]
 
 
 def test_failed_write(tmp_path, client, monkeypatch):
@@ -139,3 +146,94 @@ def test_odds_retry(tmp_path, client):
     assert summary(path)["closed"]
     assert summary(path)["missing_odds"] == []
     assert summary(path)["races"] == len(client.calls) == 2
+
+
+def test_history_reports_all_failures_after_collecting_horses(
+    tmp_path, client, monkeypatch, caplog
+):
+    monkeypatch.setattr(batch, "today", lambda: date(2026, 4, 1))
+    race_list, load = client.race_list, client.load
+    feb1, feb2, _ = race_list(2026, 2)
+    mar1, mar2, _ = race_list(2026, 3)
+    horses = ["2018100960", "2018100961", "2018100962"]
+
+    def calendar(year, month):
+        if month == 1:
+            raise ks.FetchError("offline")
+        return race_list(year, month)
+
+    def fetch(api, target):
+        assert not caplog.records
+        if api == "result":
+            if target in (feb1, feb2):
+                raise ks.ParseError("broken result")
+            race, _ = load(api, target)
+            return race, [{"race_id": target, "horse_id": hid} for hid in horses]
+        if (api, target) == ("odds", mar1):
+            raise ks.FetchError("timeout")
+        if (api, target) == ("horse", horses[1]):
+            raise ks.ParseError("invalid history")
+        return load(api, target)
+
+    caplog.set_level(logging.ERROR)
+    monkeypatch.setattr(client, "race_list", calendar)
+    monkeypatch.setattr(client, "load", fetch)
+    batch.history(tmp_path, 2026)
+    assert not partition(tmp_path, 2026, 1).exists()
+    assert not partition(tmp_path, 2026, 2).exists()
+    path = partition(tmp_path, 2026, 3)
+    assert summary(path)["races"] == 2
+    assert summary(path)["missing_odds"] == [mar1]
+    assert ("odds", mar2) in client.events
+    saved = pq.read_table(tmp_path / "horses" / "data.parquet")
+    assert saved["horse_id"].to_pylist() == [horses[0], horses[2]]
+    assert caplog.messages[0] == "history failures=5"
+    logs = [json.loads(CloudFormatter().format(r)) for r in caplog.records]
+    assert all(row["severity"] == "ERROR" for row in logs)
+    assert [(row["api"], row["target"], row["error_type"]) for row in logs[1:]] == [
+        ("race_list", "2026-01", "FetchError"),
+        ("result", feb1, "ParseError"),
+        ("result", feb2, "ParseError"),
+        ("odds", mar1, "FetchError"),
+        ("horse", horses[1], "ParseError"),
+    ]
+    assert "invalid history" in logs[-1]["message"]
+
+
+def test_history_reuses_complete_month_after_horse_error(
+    tmp_path, client, monkeypatch, caplog
+):
+    load = client.load
+
+    def fail_horse(api, target):
+        if api == "horse":
+            raise ks.ParseError("invalid history")
+        return load(api, target)
+
+    monkeypatch.setattr(client, "load", fail_horse)
+    batch.history(tmp_path, 2025, 11)
+    assert "api=horse" in caplog.text
+    client.events.clear()
+    caplog.clear()
+    monkeypatch.setattr(client, "load", load)
+    batch.history(tmp_path, 2025, 11)
+    assert client.events == [("horse", "0000000001")]
+    assert not caplog.records
+
+
+def test_history_still_raises_non_scraper_errors(tmp_path, client, caplog):
+    client.no_odds = True
+    client.failure = ValueError("inconsistent result")
+    with pytest.raises(ValueError, match="inconsistent result"):
+        batch.history(tmp_path, 2025, 1)
+    assert "api=odds" in caplog.text
+    assert not partition(tmp_path, 2025, 1).exists()
+
+
+def test_other_jobs_still_raise_horse_parse_errors(tmp_path, client):
+    def fail(*args):
+        raise ks.ParseError("invalid history")
+
+    client.load = fail
+    with pytest.raises(ks.ParseError):
+        batch.fetch_horses(tmp_path, client, ["2018100961"])
