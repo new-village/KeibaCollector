@@ -6,7 +6,7 @@ from .storage import partition, summary
 
 
 def create_app(root: Path) -> FastAPI:
-    app = FastAPI(title="KeibaAnalyzer")
+    app = FastAPI(title="KeibaCollector")
 
     @app.get("/health")
     def health():

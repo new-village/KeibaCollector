@@ -4,7 +4,7 @@ set -euo pipefail
 : "${PROJECT_ID:?}" "${GITHUB_REPOSITORY:?}" "${REPOSITORY_ID:?}"
 [[ "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ && "$REPOSITORY_ID" =~ ^[0-9]+$ ]] || exit 2
 region=asia-northeast1
-name=keiba-analyzer
+name=keiba-collector
 bucket="gs://$PROJECT_ID-$name"
 cloud() { gcloud --project="$PROJECT_ID" --quiet "$@"; }
 number=$(cloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
@@ -12,7 +12,7 @@ cloud artifacts repositories create "$name" --repository-format=docker --locatio
 cloud storage buckets create "$bucket" --location="$region" --uniform-bucket-level-access --public-access-prevention
 for kind in job api; do
   sa="$name-$kind"
-  cloud iam service-accounts create "$sa" --display-name="KeibaAnalyzer $kind"
+  cloud iam service-accounts create "$sa" --display-name="KeibaCollector $kind"
   role=roles/storage.objectViewer
   if [[ "$kind" == job ]]; then role=roles/storage.objectUser; fi
   for delay in 2 4 8 16 32; do

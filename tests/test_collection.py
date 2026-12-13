@@ -7,9 +7,9 @@ import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
 
-from keiba_analyzer import jobs as batch
-from keiba_analyzer.api import create_app
-from keiba_analyzer.storage import partition, summary
+from keiba_collector import jobs as batch
+from keiba_collector.api import create_app
+from keiba_collector.storage import partition, summary
 
 
 class Fake:

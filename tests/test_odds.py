@@ -5,10 +5,10 @@ import keibascraper as ks
 import pyarrow.parquet as pq
 import pytest
 
-from keiba_analyzer.__main__ import main
-from keiba_analyzer.jobs import collect_month, odds, today
-from keiba_analyzer.odds import history_path, read_history
-from keiba_analyzer.storage import MARKETS, partition, read_rows
+from keiba_collector.__main__ import main
+from keiba_collector.jobs import collect_month, odds, today
+from keiba_collector.odds import history_path, read_history
+from keiba_collector.storage import MARKETS, partition, read_rows
 
 RID = "2025060105021201"
 OTHER = "2025060105021202"
@@ -39,7 +39,7 @@ def test_whole_snapshot_uses_outer_time(tmp_path, client, monkeypatch):
     client.load.return_value = data
     monkeypatch.setattr(
         "sys.argv",
-        ["keiba_analyzer", "odds", RID, "--data-dir", str(tmp_path)],
+        ["keiba_collector", "odds", RID, "--data-dir", str(tmp_path)],
     )
     main()
     client.load.assert_called_once_with("odds", RID)

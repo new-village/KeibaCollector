@@ -40,12 +40,12 @@ jobs:
           echo "::add-mask::${TARGET#*:}"
           echo "project=${TARGET%:*}" >> "$GITHUB_OUTPUT"
           echo "number=${TARGET#*:}" >> "$GITHUB_OUTPUT"
-          echo "IMAGE=asia-northeast1-docker.pkg.dev/${TARGET%:*}/keiba-analyzer/app:$GITHUB_SHA" >> "$GITHUB_ENV"
+          echo "IMAGE=asia-northeast1-docker.pkg.dev/${TARGET%:*}/keiba-collector/app:$GITHUB_SHA" >> "$GITHUB_ENV"
       - run: docker build --platform linux/amd64 -t "$IMAGE" .
       - uses: google-github-actions/auth@v3
         with:
           project_id: ${{ steps.target.outputs.project }}
-          workload_identity_provider: projects/${{ steps.target.outputs.number }}/locations/global/workloadIdentityPools/keiba-analyzer/providers/github
+          workload_identity_provider: projects/${{ steps.target.outputs.number }}/locations/global/workloadIdentityPools/keiba-collector/providers/github
       - uses: google-github-actions/setup-gcloud@v3
       - run: |
           gcloud auth configure-docker asia-northeast1-docker.pkg.dev --quiet

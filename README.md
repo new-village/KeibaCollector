@@ -1,15 +1,17 @@
-# KeibaAnalyzer
+# KeibaCollector
 
-[KeibaScraper 4.0.3](https://github.com/new-village/KeibaScraper) で JRA のデータを収集し、Cloud Storage に Parquet 形式で保存します。4つの Cloud Run Job は同じコンテナイメージを使います。参照用の Cloud Run Service `keiba-analyzer-api` は別に動作します。
+KeibaCollector は、[KeibaScraper 4.0.3](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
+
+ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから4つの Cloud Run Job を実行し、Cloud Storage に保存します。収集状況を確認する参照用 API は、別の Cloud Run Service `keiba-collector-api` で動作します。
 
 ## ジョブ一覧
 
 | 処理 | Cloud Run Job | 引数 | 取得する API と順序 |
 |---|---|---|---|
-| 過去データ取得 | `keiba-analyzer-history` | `YYYY` または `YYYY,MM` | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
-| 今後1週間の出馬表取得 | `keiba-analyzer-weekly` | なし | 公開済みの全対象レースの `entry` を処理した後に `horse` |
-| 出馬表更新 | `keiba-analyzer-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
-| オッズ取得 | `keiba-analyzer-odds` | `RACE_ID` | 指定した1レースの `odds` のみ。全8券種を1時点分 |
+| 過去データ取得 | `keiba-collector-history` | `YYYY` または `YYYY,MM` | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
+| 今後1週間の出馬表取得 | `keiba-collector-weekly` | なし | 公開済みの全対象レースの `entry` を処理した後に `horse` |
+| 出馬表更新 | `keiba-collector-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
+| オッズ取得 | `keiba-collector-odds` | `RACE_ID` | 指定した1レースの `odds` のみ。全8券種を1時点分 |
 
 - `history` の対象は日本時間の昨日までです。年は4桁、月は `01`〜`12` で指定します。月を省略すると年単位で処理します。複数年は1年ずつ順に実行します。
 - `weekly` は起動日の日本時間で今日から7日後まで、両端を含む8日分の開催日を調べます。未掲載の出馬表はスキップします。定期実行は設定していません。
@@ -46,11 +48,11 @@
 [初期構築とリリース手順](cloud/README.md) に従ってデプロイします。実行例はそれぞれ独立しています。同じファイルへの同時書き込みを避けるため、実行完了を待ってから次を起動してください。
 
 ```bash
-gcloud run jobs execute keiba-analyzer-history --region=asia-northeast1 --args=2025,06 --wait
-gcloud run jobs execute keiba-analyzer-history --region=asia-northeast1 --args=2025 --wait
-gcloud run jobs execute keiba-analyzer-weekly --region=asia-northeast1 --wait
-gcloud run jobs execute keiba-analyzer-entry --region=asia-northeast1 --args="$RACE_ID" --wait
-gcloud run jobs execute keiba-analyzer-odds --region=asia-northeast1 --args="$RACE_ID" --wait
+gcloud run jobs execute keiba-collector-history --region=asia-northeast1 --args=2025,06 --wait
+gcloud run jobs execute keiba-collector-history --region=asia-northeast1 --args=2025 --wait
+gcloud run jobs execute keiba-collector-weekly --region=asia-northeast1 --wait
+gcloud run jobs execute keiba-collector-entry --region=asia-northeast1 --args="$RACE_ID" --wait
+gcloud run jobs execute keiba-collector-odds --region=asia-northeast1 --args="$RACE_ID" --wait
 ```
 
 ### 再実行と欠損
@@ -68,11 +70,11 @@ python3.13 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
 python -m pytest -q
-python -m keiba_analyzer history 2025 06
-python -m keiba_analyzer weekly
-python -m keiba_analyzer entry "$RACE_ID"
-python -m keiba_analyzer odds "$RACE_ID"
-python -m keiba_analyzer api
+python -m keiba_collector history 2025 06
+python -m keiba_collector weekly
+python -m keiba_collector entry "$RACE_ID"
+python -m keiba_collector odds "$RACE_ID"
+python -m keiba_collector api
 ```
 
 別の端末で `curl http://localhost:8080/results/2025` を実行すると、月ごとの件数と欠損IDが確認できます。ヘルスチェックは `GET /health`、API 仕様は `/docs` です。ローカルでは認証を行いません。

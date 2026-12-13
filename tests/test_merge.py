@@ -7,9 +7,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from keiba_analyzer.jobs import collect_month, store_entities, today
-from keiba_analyzer.merge import merge_runners
-from keiba_analyzer.storage import SCHEMA, partition, read_rows, summary
+from keiba_collector.jobs import collect_month, store_entities, today
+from keiba_collector.merge import merge_runners
+from keiba_collector.storage import SCHEMA, partition, read_rows, summary
 
 RID = "2025060105021201"
 HID = "2022100001"
@@ -170,12 +170,12 @@ def test_duplicate_keys_in_one_response_fail_before_publish(tmp_path, client):
 
 
 def test_entry_cli(tmp_path, client, monkeypatch):
-    from keiba_analyzer.__main__ import main
+    from keiba_collector.__main__ import main
 
     client.load.return_value = (race("entry"), [runner()])
     monkeypatch.setattr(
         "sys.argv",
-        ["keiba_analyzer", "entry", RID, "--data-dir", str(tmp_path)],
+        ["keiba_collector", "entry", RID, "--data-dir", str(tmp_path)],
     )
     main()
     client.load.assert_called_once_with("entry", RID)

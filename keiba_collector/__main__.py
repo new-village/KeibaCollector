@@ -15,7 +15,7 @@ def numeric(pattern, label):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="keiba-analyzer")
+    parser = argparse.ArgumentParser(prog="keiba-collector")
     commands = parser.add_subparsers(required=True, dest="command")
     history = commands.add_parser("history", help="Collect results, odds, then horses")
     history.add_argument("year", metavar="YYYY", type=numeric("[1-9][0-9]{3}", "YYYY"))

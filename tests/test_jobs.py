@@ -5,9 +5,9 @@ import keibascraper as ks
 import pyarrow.parquet as pq
 import pytest
 
-from keiba_analyzer import jobs
-from keiba_analyzer.__main__ import main
-from keiba_analyzer.storage import MARKETS, partition, read_rows, summary
+from keiba_collector import jobs
+from keiba_collector.__main__ import main
+from keiba_collector.storage import MARKETS, partition, read_rows, summary
 
 HID = "2022100001"
 RID = "2025060105021201"
@@ -32,7 +32,7 @@ def test_weekly_jst_cross_year(monkeypatch, client, tmp_path):
     last = "2026010406010101"
     client.race_list.side_effect = [[first, first]] + [[]] * 6 + [[last]]
     client.load.side_effect = [card(first), card(last), ({"horse_id": HID}, [])]
-    monkeypatch.setattr("sys.argv", ["keiba_analyzer", "weekly"])
+    monkeypatch.setattr("sys.argv", ["keiba_collector", "weekly"])
     main()
     days = [start + timedelta(days=n) for n in range(8)]
     assert client.race_list.call_args_list == [
@@ -80,7 +80,7 @@ def test_history_preserves_complete_and_adds_other_starts(
         [(card(r)[0], card(r)[1][0]) for r in (RID, other, past)],
     )
     client.load.side_effect = [result, odds, profile]
-    monkeypatch.setattr("sys.argv", ["keiba_analyzer", "history", "2025", "06"])
+    monkeypatch.setattr("sys.argv", ["keiba_collector", "history", "2025", "06"])
     main()
     client.race_list.assert_called_once_with(2025, 6)
     assert client.load.call_args_list == [
@@ -115,7 +115,7 @@ def test_history_preserves_complete_and_adds_other_starts(
     ],
 )
 def test_invalid_cli(monkeypatch, client, args):
-    monkeypatch.setattr("sys.argv", ["keiba_analyzer", *args])
+    monkeypatch.setattr("sys.argv", ["keiba_collector", *args])
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2

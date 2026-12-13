@@ -8,7 +8,7 @@
 
 ```bash
 export PROJECT_ID="$(gcloud config get-value project)"
-export GITHUB_REPOSITORY="new-village/KeibaAnalyzer"  # フォーク時は変更
+export GITHUB_REPOSITORY="new-village/KeibaCollector"  # フォーク時は変更
 export REPOSITORY_ID="$(curl -fsS "https://api.github.com/repos/$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 gcloud services enable --project="$PROJECT_ID" run.googleapis.com artifactregistry.googleapis.com \
   storage.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com
@@ -28,7 +28,7 @@ export PROJECT_ID="$(gcloud config get-value project)"
 ./cloud/deploy.sh "$(git rev-parse HEAD)"
 ```
 
-[一覧](../README.md#ジョブ一覧) の4つの Job と認証必須の Service `keiba-analyzer-api` を更新します。Job だけの更新は `JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"` で行えます。バケット `gs://$PROJECT_ID-keiba-analyzer` を [Cloud Storage FUSE](https://cloud.google.com/run/docs/configuring/jobs/cloud-storage-volume-mounts) で /data にマウントします。Job は書き込み可能、Service は読み取り専用です。
+[一覧](../README.md#ジョブ一覧) の4つの Job と認証必須の Service `keiba-collector-api` を更新します。Job だけの更新は `JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"` で行えます。バケット `gs://$PROJECT_ID-keiba-collector` を [Cloud Storage FUSE](https://cloud.google.com/run/docs/configuring/jobs/cloud-storage-volume-mounts) で /data にマウントします。Job は書き込み可能、Service は読み取り専用です。
 
 ## 動作確認
 
@@ -36,9 +36,9 @@ export PROJECT_ID="$(gcloud config get-value project)"
 
 ```bash
 for job in history weekly entry odds; do
-  gcloud run jobs execute "keiba-analyzer-$job" --project="$PROJECT_ID" --region=asia-northeast1 --args=--help --wait
+  gcloud run jobs execute "keiba-collector-$job" --project="$PROJECT_ID" --region=asia-northeast1 --args=--help --wait
 done
-URL=$(gcloud run services describe keiba-analyzer-api --project="$PROJECT_ID" \
+URL=$(gcloud run services describe keiba-collector-api --project="$PROJECT_ID" \
   --region=asia-northeast1 --format='value(status.url)')
 curl -fsS -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/health"
 ```
