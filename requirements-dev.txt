@@ -7,3 +7,4 @@ Pygments==2.21.0
 pytest==9.2.0
 ruff==0.17.7
 truststore==0.10.5
+-r gateway/requirements.txt

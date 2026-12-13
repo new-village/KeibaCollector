@@ -149,6 +149,8 @@ python -m keiba_collector api
 
 ## 参照API
 
+[Google ログインと Muse 連携](cloud/README.md#google-ログインと-muse-連携) には専用の OAuth ゲートウェイを使用できます。
+
 `keiba-collector-api` は保存済みの Parquet とそのメタデータだけを読みます。参照時に JRA への問い合わせやバッチ起動は行いません。Cloud Run は IAM 認証が必要です。呼び出し例は [Cloud Run の動作確認](cloud/README.md#動作確認) を参照してください。
 
 | GET | 内容 |

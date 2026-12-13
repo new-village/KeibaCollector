@@ -1,0 +1,4 @@
+fastmcp-slim[server]==4.2.9
+google-auth[requests]==2.63.5
+requests==2.34.2
+uvicorn==0.56.0
