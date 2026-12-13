@@ -1,0 +1,4 @@
+*
+!requirements.txt
+!keiba_analyzer/
+keiba_analyzer/__pycache__/

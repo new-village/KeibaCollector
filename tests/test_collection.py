@@ -1,0 +1,129 @@
+from datetime import date, time
+
+import keibascraper as ks
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+import pytest
+from fastapi.testclient import TestClient
+
+from keiba_analyzer import collect as batch
+from keiba_analyzer.api import create_app
+from keiba_analyzer.storage import partition, summary
+
+
+class Fake:
+    def __init__(self):
+        self.calls = []
+        self.failure = None
+
+    def race_list(self, year, month):
+        prefix = f"{year}{month:02}01050101"
+        return [prefix + "01", prefix + "02", prefix + "01"]
+
+    def load(self, kind, rid):
+        if kind == "odds":
+            if getattr(self, "no_odds", False):
+                raise ks.DataNotFoundError("odds", rid, "unavailable")
+            return {
+                bet: [{"race_id": rid, "numbers": (1, 2, 3), "odds": 123.4}]
+                for bet in ks.OddsData.__required_keys__
+            }
+        assert kind == "result"
+        self.calls.append(rid)
+        if rid.endswith("02") and self.failure:
+            raise self.failure
+        return {
+            "race_id": rid,
+            "race_date": date.fromisoformat(rid[:8]),
+            "race_time": time(12, 5),
+            "payouts": [{"bet_type": "win", "numbers": (1,), "payout_yen": 230}],
+        }, [{"race_id": rid, "horse_id": "0000000001", "rank": 1}]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
+@pytest.fixture
+def client(monkeypatch):
+    fake = Fake()
+    monkeypatch.setattr(batch.ks, "Client", lambda: fake)
+    monkeypatch.setattr(batch, "today", lambda: date(2026, 3, 1))
+    return fake
+
+
+def test_years_and_api(tmp_path, client):
+    batch.collect(tmp_path, [2024, 2025, 2025], None, False)
+    batch.collect(tmp_path, [2024, 2025], None, False)
+    assert len(client.calls) == 48
+    table = ds.dataset(
+        tmp_path / "results", format="parquet", partitioning="hive"
+    ).to_table()
+    assert table.num_rows == 48
+    row = table.to_pylist()[0]
+    assert row["race_date"] == date(row["year"], row["month"], 1)
+    assert row["race_time"] == time(12, 5)
+    assert row["runners"][0]["horse_id"] == "0000000001"
+    assert row["odds"]["trifecta"][0]["numbers"] == [1, 2, 3]
+    assert row["payouts"][0]["numbers"] == [1]
+    with TestClient(create_app(tmp_path)) as api:
+        assert api.get("/healthz").status_code == 200
+        assert api.get("/results/2023").status_code == 404
+        assert api.get("/results/2024").json()["races"] == 24
+
+
+def test_cutoff(tmp_path, client):
+    batch.collect(tmp_path, [2026], None, False)
+    assert len(client.calls) == 4
+    assert not partition(tmp_path, 2026, 3).exists()
+    with pytest.raises(ValueError):
+        batch.collect(tmp_path, [2027], None, False)
+
+
+def test_partial_retry(tmp_path, client):
+    client.failure = ks.DataNotFoundError("result", "id", "unpublished")
+    batch.collect(tmp_path, [2025], [2], False)
+    path = partition(tmp_path, 2025, 2)
+    assert summary(path)["missing"] == [client.calls[-1]]
+    client.failure = None
+    batch.collect(tmp_path, [2025], [2], False)
+    assert len(client.calls) == 3
+    assert summary(path)["races"] == 2
+    assert not summary(path)["missing"]
+
+
+@pytest.mark.parametrize("error", [ks.FetchError("offline"), ks.ParseError("invalid")])
+def test_failed_refresh(tmp_path, client, error):
+    batch.collect(tmp_path, [2025], [1], False)
+    path = partition(tmp_path, 2025, 1)
+    before = path.read_bytes()
+    client.failure = error
+    with pytest.raises(type(error)):
+        batch.collect(tmp_path, [2025], [1], True)
+    assert path.read_bytes() == before
+
+
+def test_failed_write(tmp_path, client, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("storage full")
+
+    monkeypatch.setattr(pq, "write_table", fail)
+    with pytest.raises(OSError):
+        batch.collect(tmp_path, [2025], [1], False)
+    assert not list(tmp_path.rglob("*.parquet"))
+    assert not list(tmp_path.rglob(".upload-*"))
+
+
+def test_odds_retry_and_limit(tmp_path, client):
+    client.no_odds = True
+    batch.collect(tmp_path, [2025], [6], False, 1)
+    path = partition(tmp_path, 2025, 6)
+    assert summary(path)["missing_odds"] == client.calls
+    assert not summary(path)["closed"]
+    client.no_odds = False
+    batch.collect(tmp_path, [2025], [6], False)
+    assert summary(path)["closed"]
+    assert summary(path)["missing_odds"] == []
+    assert summary(path)["races"] == len(client.calls) == 2

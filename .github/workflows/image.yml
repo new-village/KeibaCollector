@@ -1,0 +1,52 @@
+name: Test and publish
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements-dev.txt && pip check
+      - run: python -m pytest -q
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.GCP_TARGET != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: target
+        env:
+          TARGET: ${{ vars.GCP_TARGET }}
+        run: |
+          echo "::add-mask::${TARGET%:*}"
+          echo "::add-mask::${TARGET#*:}"
+          echo "project=${TARGET%:*}" >> "$GITHUB_OUTPUT"
+          echo "number=${TARGET#*:}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=asia-northeast1-docker.pkg.dev/${TARGET%:*}/keiba-analyzer/app:$GITHUB_SHA" >> "$GITHUB_ENV"
+      - run: docker build --platform linux/amd64 -t "$IMAGE" .
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ steps.target.outputs.project }}
+          workload_identity_provider: projects/${{ steps.target.outputs.number }}/locations/global/workloadIdentityPools/keiba-analyzer/providers/github
+      - uses: google-github-actions/setup-gcloud@v3
+      - run: |
+          gcloud auth configure-docker asia-northeast1-docker.pkg.dev --quiet
+          docker push "$IMAGE"
