@@ -48,7 +48,8 @@ def fetch_odds(client, rid):
     if stamp is None or not any(data[m] for m in MARKETS):
         logger.warning("No timestamped odds for %s", rid)
         return None
-    # Only the outer timestamp is the key. Preserve the original screen times.
+    # KeibaScraper normalizes advance odds to midnight and final odds to post time.
+    # Preserve the per-quote times, even when they differ from the snapshot key.
     row = {
         **data,
         "source_time": stamp.strftime("%H%M"),

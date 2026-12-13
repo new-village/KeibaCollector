@@ -1,4 +1,4 @@
-from datetime import time
+from datetime import date, time
 from unittest.mock import MagicMock
 
 import keibascraper as ks
@@ -78,7 +78,6 @@ def test_collect_final_after_live_preserves_quotes_and_month(tmp_path, client):
     client.load.return_value = prices(time(9, 35))
     ingest(tmp_path, "odds", [RID])
     final = prices(time(9, 40), 3.8)
-    final["win"][0]["source_time"] = None
     client.race_list.return_value = [RID]
     client.load.side_effect = [
         ({"race_id": RID}, [{"race_id": RID, "horse_id": "2022100001"}]),
@@ -87,7 +86,7 @@ def test_collect_final_after_live_preserves_quotes_and_month(tmp_path, client):
     collect(tmp_path, [2025], [6], False)
     rows = read_history(history_path(tmp_path, RID))
     assert list(rows) == [(RID, "0935"), (RID, "0940")]
-    assert rows[RID, "0940"]["win"][0].as_py()[0]["source_time"] is None
+    assert rows[RID, "0940"]["win"][0].as_py()[0]["source_time"] == time(9, 40)
     month = partition(tmp_path, 2025, 6)
     assert read_rows(month)[RID]["odds"][0]["win"].equals(rows[RID, "0940"]["win"][0])
     before = month.read_bytes()
@@ -133,3 +132,36 @@ def test_failed_history_write_keeps_previous_day(tmp_path, client, monkeypatch):
         ingest(tmp_path, "odds", [RID])
     assert path.read_bytes() == before
     assert not list(path.parent.glob(".upload-*"))
+
+
+def test_advance_live_and_final_via_scraper(tmp_path, monkeypatch):
+    # Exercise the pinned library's parsing and our Parquet keys without network I/O.
+    def screen(self, screen, token, lane):
+        body = "発売対象外"
+        if lane == "1":
+            body = f"""<table class="tanpuku"><tbody><tr>
+                <td class="num">1</td><td class="odds_tan">{price}</td>
+                <td class="odds_fuku">1.1-1.3</td>
+                </tr></tbody></table>"""
+        return f"""<title>オッズ</title>
+            <div class="race_header"><div class="date_line">
+            <div class="date">2025年6月1日 2回東京12日</div>
+            <div class="time">発走時刻 9時40分</div></div>
+            <div class="race_number"><img alt="1レース"></div></div>
+            <div class="refresh_line"><div class="time">{label}</div></div>
+            <div id="odds_list">{body}</div>"""
+
+    monkeypatch.setattr("keibascraper.jra.today", lambda: date(2025, 6, 1))
+    monkeypatch.setattr(ks.Client, "_request", screen)
+    for label, price in [
+        ("5月31日 09時05分現在オッズ", 4.0),
+        ("前日18時00分現在オッズ", 3.8),
+        ("6月1日 09時05分現在オッズ", 3.5),
+        ("最終オッズ", 3.2),
+    ]:
+        ingest(tmp_path, "odds", [RID])
+    rows = read_history(history_path(tmp_path, RID))
+    assert list(rows) == [(RID, "0000"), (RID, "0905"), (RID, "0940")]
+    quotes = [row["win"][0].as_py()[0] for row in rows.values()]
+    assert [q["odds"] for q in quotes] == [3.8, 3.5, 3.2]
+    assert [q["source_time"] for q in quotes] == [time.min, time(9, 5), time(9, 40)]
