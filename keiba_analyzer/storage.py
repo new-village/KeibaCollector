@@ -41,13 +41,47 @@ SCHEMA = pa.schema(
 )
 
 
+HORSE_SCHEMA = pa.schema(list(arrow_type(ks.Horse)))
+
+
+def compatible(schema):
+    # 4.0.0 had three additional nullable strings in Runner.
+    if schema.equals(SCHEMA):
+        return True
+    if schema.names != SCHEMA.names:
+        return False
+    old = schema.field("runners").type
+    if not pa.types.is_list(old) or not pa.types.is_struct(old.value_type):
+        return False
+    removed = {"owner", "breeder", "opponent_name"}
+    if not removed.issubset(f.name for f in old.value_type if f.type == pa.string()):
+        return False
+    fields = [f for f in old.value_type if f.name not in removed]
+    updated = schema.set(
+        schema.get_field_index("runners"),
+        pa.field("runners", pa.list_(pa.struct(fields))),
+    )
+    return updated.equals(SCHEMA)
+
+
+def read_rows(path: Path):
+    with pq.ParquetFile(path) as file:
+        if not compatible(file.schema_arrow):
+            raise ValueError(f"Unexpected schema: {path}")
+        saved = file.read(use_threads=False).cast(SCHEMA)
+    ids = saved["race_id"].to_pylist()
+    if not all(ids) or len(set(ids)) != len(ids):
+        raise ValueError(f"Missing or duplicate race ID: {path}")
+    return {rid: saved.slice(i, 1) for i, rid in enumerate(ids)}
+
+
 def partition(root: Path, year: int, month: int) -> Path:
     return root / "results" / f"year={year}" / f"month={month:02}" / "results.parquet"
 
 
 def summary(path: Path) -> dict:
     with pq.ParquetFile(path) as file:
-        if not file.schema_arrow.equals(SCHEMA):
+        if not compatible(file.schema_arrow):
             raise ValueError(f"Unexpected schema: {path}")
         return {
             **json.loads(file.metadata.metadata[b"collection"]),
@@ -59,14 +93,40 @@ def publish(path: Path, rows: list[pa.Table], info: dict):
     table = pa.concat_tables(rows).replace_schema_metadata(
         {b"collection": json.dumps(info).encode()}
     )
+    write_table(path, table)
+
+
+def insert_horses(root, profiles):
+    path = root / "horses" / "data.parquet"
+    previous = []
+    if path.exists():
+        with pq.ParquetFile(path) as file:
+            if not file.schema_arrow.equals(HORSE_SCHEMA):
+                raise ValueError(f"Unexpected schema: {path}")
+            previous = file.read(use_threads=False).to_pylist()
+    horses = {h["horse_id"]: h for h in previous}
+    if len(horses) != len(previous):
+        raise ValueError("Duplicate horse ID in horses")
+    for profile in profiles:
+        horses.setdefault(profile["horse_id"], profile)
+    if len(horses) > len(previous):
+        write_table(
+            path, pa.Table.from_pylist(list(horses.values()), schema=HORSE_SCHEMA)
+        )
+
+
+def write_table(path, table):
     path.parent.mkdir(parents=True, exist_ok=True)
     # Finish and close the entire object before replacing the published path.
     with NamedTemporaryFile(dir=path.parent, prefix=".upload-", delete=False) as tmp:
         staged = Path(tmp.name)
     try:
         pq.write_table(table, staged, compression="zstd")
-        if summary(staged)["races"] != len(rows):
-            raise ValueError(f"Incomplete Parquet: {staged}")
+        with pq.ParquetFile(staged) as file:
+            if file.metadata.num_rows != table.num_rows or not file.schema_arrow.equals(
+                table.schema
+            ):
+                raise ValueError(f"Incomplete Parquet: {staged}")
         staged.replace(path)
     finally:
         staged.unlink(missing_ok=True)

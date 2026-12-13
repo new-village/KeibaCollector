@@ -1,21 +1,23 @@
 # KeibaAnalyzer
 
-[KeibaScraper 4.0.0](https://github.com/new-village/KeibaScraper) で JRA のレース結果、出走馬の成績、払戻、全8券種のオッズを収集し、月別の Parquet に保存します。1つのコンテナを `collect`（Cloud Run Job）と `api`（Cloud Run Service）で使い分けます。
+[KeibaScraper 4.0.1](https://github.com/new-village/KeibaScraper) で JRA のレース結果、出走馬の成績、払戻、全8券種のオッズを月別の Parquet に保存します。同じコンテナで年別収集（`collect`）、ID 指定の取り込み（`ingest`）、参照 API（`api`）を実行できます。
 
-## API と保存先の対応（設計案）
+## APIと保存先のマージマトリックス
 
-現行の `collect` は `result` と `odds` を取得し、[月別の results.parquet](#データ形式) にまとめて保存します。次の表は、今後データを5つの論理テーブルに統合する際の書き込み規則です。各セルは同じキーのデータが届いたときの処理を示します。「—」のテーブルは更新しません。
+各セルは **キー未登録時 / 登録済み時** の処理です。— は書き込みなしを表します。
 
 | KeibaScraper API | races | runners | payouts | odds | horses |
 |---|---|---|---|---|---|
-| `load("entry")` | 出馬表の情報を追加・更新 | 出走予定馬を追加・更新 | — | — | — |
-| `load("result")` | 施行情報を最優先で反映 | 全馬の成績を最優先で反映 | レース単位で差し替え | — | — |
-| `load("odds")` | — | — | — | 時系列を追加・確定値を更新 | — |
-| `load("horse")` | 過去走から追加・補完 | 対象馬の過去走を追加・補完 | — | — | 馬IDごとに登録・更新 |
+| `entry` | 追加 / 維持 | 追加 / 維持 | — | — | — |
+| `horse` | 追加 / 維持 | 追加 / 維持 | — | — | 追加 / 維持 |
+| `result` | 追加 / 置換 | 追加 / 置換 | 追加 / 置換 | — | — |
+| `odds` | — | — | — | 保存 / 再取得時に置換 | — |
 
-たとえば `horse` から16頭立てのレースを見つけたら、`races` に1件、`runners` に対象馬の1件を登録します。後で `result` を取得したときは同じ馬の行に成績を統合し、残り15頭を追加します。**レースの登録だけでは結果の収集を完了にしません。**
+- **追加** は INSERT、**維持** は何もしない、**置換** は同じキーの行を DELETE して INSERT する処理です。カラム単位の補完は行いません。
+- `races` は `race_id`、`runners` は `race_id + horse_id`、`horses` は `horse_id` で個別に判定します。既存レースにも未登録の馬を追加できます。
+- `payouts` はレース行に含まれ、`result` と一緒に一覧ごと置き換わります。`odds` は独立して扱い、`result` の取り込みだけでは変更しません。
 
-[テーブル別のマージ規則](docs/merge-rules.md) に、照合キー、項目の優先順位、訂正時の扱い、重複判定の例をまとめています。
+[キーの例外・再実行時の動作・具体例](docs/merge-rules.md)
 
 ## ローカル実行
 
@@ -32,6 +34,16 @@ python -m keiba_analyzer api
 
 別の端末で `curl http://localhost:8080/results/2025` を実行すると、収集済みの月ごとの件数と欠損IDが確認できます。ヘルスチェックは `GET /health`、API 仕様は `/docs` です。ローカルでは認証を行いません。
 
+### ID を指定して取り込む
+
+`ingest` は指定した API だけを呼び出します。ID は空白区切りで複数指定できます。`entry` は掲載中のレースIDに置き換えてください。
+
+```bash
+python -m keiba_analyzer ingest entry "$RACE_ID"
+python -m keiba_analyzer ingest horse 2022105102
+python -m keiba_analyzer ingest result 2025060105021201
+```
+
 ## Google Cloud
 
 初期構築とリリース手順は [cloud/README.md](cloud/README.md) を参照してください。デプロイ後、年を指定してジョブを起動します。
@@ -40,6 +52,8 @@ python -m keiba_analyzer api
 gcloud run jobs execute keiba-analyzer --region=asia-northeast1 \
   --args=collect,--year,2025
 ```
+
+ID 指定の例は `--args=ingest,result,2025060105021201` です。以下は `collect` の動作です。
 
 - 複数年を順に処理する場合は `--args=collect,--year,2024,--year,2025` を指定します。大量取得は時間がかかるため、24時間のタスク上限を考慮して年ごとに分けることを推奨します。
 - `--month,6` で対象月を限定できます。`--limit,1` は単一年・単一月の先頭1候補を試すための指定です。
@@ -53,11 +67,12 @@ gcloud run jobs execute keiba-analyzer --region=asia-northeast1 \
 保存先は `DATA_DIR`（ローカル既定値は `./data`、Cloud Run はバケットをマウントした `/data`）です。`--data-dir` で上書きできます。
 
 ```text
+horses/data.parquet
 results/year=2024/month=12/results.parquet
 results/year=2025/month=01/results.parquet
 ```
 
-1行が1レースです。16桁の文字列 `race_id` をキーとし、Race の各フィールドに加えて、全馬の `runners` と券種別の `odds` をネストしています。買い目の `numbers` は枠連だけ枠番で、それ以外は馬番です。複勝とワイドは `odds_min`・`odds_max` を使います。取得したオッズは取得時点のスナップショットです。
+`horses/data.parquet` は1行が1頭のプロフィールです。`results.parquet` は1行が1レースです。16桁の文字列 `race_id` をキーとし、Race の各フィールドに加えて、取得済みの `runners` と券種別の `odds` をネストしています。買い目の `numbers` は枠連だけ枠番で、それ以外は馬番です。複勝とワイドは `odds_min`・`odds_max` を使います。取得したオッズは取得時点のスナップショットです。
 
 ```python
 import pyarrow.dataset as ds

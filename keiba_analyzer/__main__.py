@@ -16,8 +16,11 @@ def main():
         "--limit", type=int, help="First N candidates of a single month for testing"
     )
     batch.add_argument("--refresh", action="store_true")
+    single = commands.add_parser("ingest", help="Load selected race or horse IDs")
+    single.add_argument("source", choices=("entry", "horse", "result"))
+    single.add_argument("ids", nargs="+")
     api = commands.add_parser("api", help="Serve collection summaries")
-    for cmd in (batch, api):
+    for cmd in (batch, single, api):
         cmd.add_argument(
             "--data-dir", type=Path, default=os.getenv("DATA_DIR", "./data")
         )
@@ -27,6 +30,10 @@ def main():
         from .collect import collect
 
         collect(args.data_dir, args.year, args.month, args.refresh, args.limit)
+    elif args.command == "ingest":
+        from .collect import ingest
+
+        ingest(args.data_dir, args.source, args.ids)
     else:
         import uvicorn
 
