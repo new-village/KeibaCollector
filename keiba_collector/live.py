@@ -25,6 +25,7 @@ class Settings:
     entry_minutes_before: list[int]
     odds_minutes_before: list[int]
     check_minutes_before: list[int]
+    post_race_delay_minutes: int = 20
 
     @classmethod
     def read(cls, path: Path):
@@ -35,6 +36,9 @@ class Settings:
         settings = cls(**data)
         if settings.start_time >= settings.end_time:
             raise ValueError("Invalid live collection window")
+        delay = settings.post_race_delay_minutes
+        if type(delay) is not int or not 0 < delay < 1440:
+            raise ValueError("Invalid post-race delay")
         for kind, offsets in settings.offsets():
             if (
                 not isinstance(offsets, list)
@@ -57,9 +61,19 @@ class Event:
     rid: str
     kind: str
 
+    @property
+    def after_post(self):
+        return self.kind in ("result", "post_odds")
+
     def priority(self):
-        # Process the closest post first, checking its card before its odds.
-        return self.due, self.post, self.rid, self.kind == "odds"
+        # Finish time-sensitive pre-race requests before collecting results.
+        return (
+            self.due,
+            self.after_post,
+            self.post,
+            self.rid,
+            self.kind in ("odds", "post_odds"),
+        )
 
 
 def plan(settings, rid, post, since, end):
@@ -67,13 +81,18 @@ def plan(settings, rid, post, since, end):
     if post > end:
         logger.warning("Beyond live window: %s %s", rid, post)
         return []
-    return [
+    events = [
         Event(post - offset * MINUTE, post, rid, kind)
         for kind, offsets in settings.offsets()
         for offset in offsets
         if post - offset * MINUTE >= since
         and not (kind == "check" and offset in settings.entry_minutes_before)
     ]
+    due = post + settings.post_race_delay_minutes * MINUTE
+    if since <= due < end:
+        events.append(Event(due, post, rid, "result"))
+        events.append(Event(due, post, rid, "post_odds"))
+    return events
 
 
 def read_card(client, rid):
@@ -156,31 +175,47 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
         slot = [event for event in pending if event.due == due]
         pending = [event for event in pending if event.due != due]
         snapshots = []
-        entries = []
+        records = []
+        post_odds = {}
         invalidated = set()
         for event in slot:
             rid = event.rid
             if rid in invalidated:
                 continue
-            if now() >= min(end, due + MINUTE, event.post):
+            deadline = end if event.after_post else min(end, due + MINUTE, event.post)
+            if now() >= deadline:
                 logger.warning("Expired %s %s at %s", event.kind, rid, due)
                 errors += 1
                 continue
             logger.info("Live %s %s due=%s post=%s", event.kind, rid, due, event.post)
             try:
-                if event.kind == "odds":
+                if event.kind == "result":
+                    race, runners = client.load("result", rid)
+                    if (
+                        race["race_id"] != rid
+                        or not runners
+                        or any(r["race_id"] != rid for r in runners)
+                    ):
+                        raise ks.ParseError(f"Inconsistent result: {rid}")
+                    records.append(("result", race, runners))
+                    continue
+                if event.kind in ("odds", "post_odds"):
                     row = fetch_odds(client, rid)
-                    if row is not None and now() < min(event.post, end):
-                        snapshots.append(row)
-                    elif row is not None:
-                        logger.warning("Discarding late odds for %s", rid)
+                    if row is None:
+                        continue
+                    if not event.after_post and now() >= min(event.post, end):
+                        logger.warning("Discarding late pre-race odds for %s", rid)
                         errors += 1
+                        continue
+                    snapshots.append(row)
+                    if event.after_post:
+                        post_odds[rid] = row
                     continue
                 race, runners = read_card(client, rid)
             except ks.DataNotFoundError as exc:
                 logger.warning("Unavailable %s %s: %s", event.kind, rid, exc)
                 # A closed odds market alone does not imply a cancelled race.
-                if event.kind != "odds":
+                if event.kind in ("entry", "check"):
                     invalidated.add(rid)
                     pending = [e for e in pending if e.rid != rid]
                 continue
@@ -197,12 +232,12 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
                 pending = [e for e in pending if e.rid != rid]
                 pending.extend(plan(settings, rid, post, now(), end))
             if (event.kind == "entry" or changed) and now() < post <= end:
-                entries.append((race, runners))
+                records.append(("entry", race, runners))
         if snapshots:
             save_history(root, snapshots)
-        if entries:
-            save_races(root, "entry", {day.strftime("%Y%m"): entries})
-        saved += len(snapshots) + len(entries)
+        if records:
+            save_races(root, {day.strftime("%Y%m"): records}, post_odds=post_odds)
+        saved += len(snapshots) + len(records)
 
     logger.info(
         "Live finished %s races=%d saved=%d errors=%d", day, len(ids), saved, errors

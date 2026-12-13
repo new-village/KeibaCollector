@@ -42,7 +42,9 @@ def save_month(path, rows, info, pending):
     )
 
 
-def store_entities(root, client, source, entity_ids, *, skip_unpublished=False):
+def store_entities(
+    root, client, source, entity_ids, *, skip_unpublished=False, protect_results=False
+):
     """Fetch keyed race cards or horse starts and group updates by month."""
     months = defaultdict(list)
     profiles = []
@@ -70,21 +72,29 @@ def store_entities(root, client, source, entity_ids, *, skip_unpublished=False):
                         race.get("race_date"),
                     )
                     continue
-                months[race["race_id"][:6]].append((race, [runner]))
+                months[race["race_id"][:6]].append((source, race, [runner]))
         else:
             race, runners = data
             if race["race_id"] != entity_id:
                 raise ValueError(f"Inconsistent {source}: {entity_id}")
-            months[entity_id[:6]].append((race, runners))
+            months[entity_id[:6]].append((source, race, runners))
             horse_ids.update(r["horse_id"] for r in runners if r.get("horse_id"))
 
-    save_races(root, source, months)
+    save_races(root, months, protect_results=source == "horse" or protect_results)
     if profiles:
         replace_horses(root, profiles)
     return horse_ids
 
 
-def save_races(root, source, months):
+def with_odds(row, snapshot):
+    # Reuse the same Arrow buffers for the monthly results and the history.
+    markets = pa.StructArray.from_arrays(
+        [snapshot[m].chunk(0) for m in MARKETS], names=MARKETS
+    )
+    return with_column(row, "odds", pa.chunked_array([markets]))
+
+
+def save_races(root, months, *, protect_results=False, post_odds=None):
     """Apply already fetched records without a second request to JRA."""
     for ym, records in months.items():
         year, month = int(ym[:4]), int(ym[4:])
@@ -101,7 +111,7 @@ def save_races(root, source, months):
             info = summary(path)
         pending = set(info.get("pending_results", []))
         if path.exists():
-            if source == "horse":
+            if protect_results:
                 # Read only the key column before loading a month of nested odds.
                 with pq.ParquetFile(path) as file:
                     complete = (
@@ -109,19 +119,30 @@ def save_races(root, source, months):
                         - pending
                     )
                 records = [
-                    (race, runners)
-                    for race, runners in records
+                    (source, race, runners)
+                    for source, race, runners in records
                     if race["race_id"] not in complete
                 ]
                 if not records:
                     continue
             rows = read_rows(path)
-        for race, runners in records:
+        for source, race, runners in records:
             rid = race["race_id"]
             if rid not in rows:
                 info["closed"] = False
             apply_race(rows, source, race, runners)
             if source == "result":
+                # Only the post-time key represents final prices in KeibaScraper.
+                # Keep other quotes in the daily file so the monthly job can retry.
+                if post_odds and rid in post_odds:
+                    snapshot = post_odds[rid]
+                    post = race.get("race_time")
+                    if post and snapshot["source_time"][0].as_py() == post.strftime(
+                        "%H%M"
+                    ):
+                        rows[rid] = with_odds(rows[rid], snapshot)
+                    else:
+                        logger.warning("No confirmed post-time odds for %s", rid)
                 pending.discard(rid)
                 if rid in info["missing"]:
                     info["missing"].remove(rid)
@@ -201,11 +222,7 @@ def collect_month(
         if snapshot is None:
             continue
         observations.append(snapshot)
-        # Reuse the same Arrow buffers for the monthly results and the history.
-        markets = pa.StructArray.from_arrays(
-            [snapshot[m].chunk(0) for m in MARKETS], names=MARKETS
-        )
-        rows[rid] = with_column(rows[rid], "odds", pa.chunked_array([markets]))
+        rows[rid] = with_odds(rows[rid], snapshot)
         if index % 50 == 0:
             logger.info("Collected %d/%d", index, len(ids))
 
@@ -290,7 +307,12 @@ def weekly(root: Path):
                 if offset == 1:
                     tomorrow.add(rid)
         horse_ids = store_entities(
-            root, client, "entry", sorted(ids), skip_unpublished=True
+            root,
+            client,
+            "entry",
+            sorted(ids),
+            skip_unpublished=True,
+            protect_results=True,
         )
         failures = collect_advance_odds(root, client, sorted(tomorrow))
         fetch_horses(root, client, horse_ids)

@@ -10,7 +10,7 @@ import pytest
 from keiba_collector import live
 from keiba_collector.__main__ import main
 from keiba_collector.odds import JST, history_path, read_history
-from keiba_collector.storage import MARKETS, partition, read_rows
+from keiba_collector.storage import MARKETS, partition, read_rows, summary
 
 CONFIG = Path(live.__file__).with_name("live.toml")
 SETTINGS = live.Settings.read(CONFIG)
@@ -33,6 +33,7 @@ class Day:
         self.race_list = Mock(return_value=list(posts))
         self.exceptions = {}
         self.status = {}
+        self.post_quote_times = {}
 
     def sleep(self, seconds):
         assert seconds >= 0
@@ -45,10 +46,19 @@ class Day:
         self.sleep(self.step)
         if key in self.exceptions:
             raise self.exceptions[key]
-        if kind == "entry":
-            post = self.posts[rid]
-            if callable(post):
-                post = post(stamp)
+        post = self.posts[rid]
+        if callable(post):
+            post = post(stamp)
+        if kind in ("entry", "result"):
+            if kind == "result":
+                return {
+                    "race_id": rid,
+                    "race_time": post,
+                    "payouts": [
+                        {"bet_type": "win", "numbers": (1,), "payout_yen": 340}
+                    ],
+                    "refunds": [],
+                }, [{"race_id": rid, "horse_id": "2022100001", "rank": 1}]
             return {"race_id": rid, "race_time": post}, [
                 {
                     "race_id": rid,
@@ -59,7 +69,13 @@ class Day:
         assert kind == "odds"
         markets = {m: [] for m in MARKETS}
         markets["win"] = [{"race_id": rid, "numbers": (1,), "odds": 3.4}]
-        return dict(markets, race_id=rid, source_time=stamp.time())
+        # Final prices are keyed by post time, not the time we fetched them.
+        source_time = (
+            self.post_quote_times.get(rid, post)
+            if stamp.time() >= post
+            else stamp.time()
+        )
+        return dict(markets, race_id=rid, source_time=source_time)
 
     def run(self, root, settings=SETTINGS):
         live.collect_day(
@@ -90,10 +106,19 @@ def test_full_day_three_tracks_36_races(tmp_path):
     )
     entries = read_rows(partition(tmp_path, 2026, 12))
     quotes = read_history(history_path(tmp_path, RID))
-    assert len(entries) == 36 and len(quotes) == 252
+    assert len(entries) == 36 and len(quotes) == 288
+    assert summary(partition(tmp_path, 2026, 12))["pending_results"] == []
+    assert len([k for k, r, t in day.calls if k == "result"]) == 36
     for rid, post in posts.items():
         assert entries[rid]["race_time"][0].as_py() == post
         stamp = datetime.combine(day.current.date(), post, JST)
+        assert (
+            "result",
+            rid,
+            (stamp + 20 * live.MINUTE).strftime("%H:%M"),
+        ) in day.calls
+        assert entries[rid]["runners"][0].as_py()[0]["rank"] == 1
+        assert entries[rid]["payouts"][0].as_py()[0]["payout_yen"] == 340
         # One discovery, then exactly three checks, including the 50-minute update.
         cards = [t for k, r, t in day.calls if k == "entry" and r == rid]
         assert cards[1:] == [
@@ -103,7 +128,11 @@ def test_full_day_three_tracks_36_races(tmp_path):
             (stamp - m * live.MINUTE).strftime("%H:%M")
             for m in (60, 30, 10, 5, 4, 2, 1)
         ]
-        assert day.quotes(rid) == expected
+        assert day.quotes(rid) == expected + [
+            (stamp + 20 * live.MINUTE).strftime("%H:%M")
+        ]
+        assert (rid, post.strftime("%H%M")) in quotes
+        assert entries[rid]["odds"][0]["win"].as_py()[0]["odds"] == 3.4
         assert all((rid, t.replace(":", "")) in quotes for t in expected)
     assert day.current < at("17:00")
 
@@ -120,9 +149,10 @@ def test_non_meeting_day_and_outside_window(tmp_path):
 def test_restart_skips_elapsed_slots(tmp_path):
     day = Day({RID: time(10), OTHER: time(9, 30)}, "09:55:15")
     day.run(tmp_path)
-    assert day.quotes() == ["09:56", "09:58", "09:59"]
+    assert day.quotes() == ["09:56", "09:58", "09:59", "10:20"]
     assert day.quotes(OTHER) == []
-    assert not partition(tmp_path, 2026, 12).exists()
+    assert [c for c in day.calls if c[0] == "result"] == [("result", RID, "10:20")]
+    assert set(read_rows(partition(tmp_path, 2026, 12))) == {RID}
 
 
 def test_same_minute_prefers_odds_and_closer_post(tmp_path):
@@ -153,6 +183,7 @@ def test_reschedule_only_affected_race(tmp_path):
         "10:01",
         "10:03",
         "10:04",
+        "10:25",
     ]
     assert day.quotes(OTHER) == [
         "09:00",
@@ -162,6 +193,11 @@ def test_reschedule_only_affected_race(tmp_path):
         "09:56",
         "09:58",
         "09:59",
+        "10:20",
+    ]
+    assert [c for c in day.calls if c[0] == "result"] == [
+        ("result", OTHER, "10:20"),
+        ("result", RID, "10:25"),
     ]
     assert read_rows(partition(tmp_path, 2026, 12))[RID]["race_time"][
         0
@@ -201,7 +237,7 @@ def test_odds_error_does_not_stop_other_slots(tmp_path):
     with pytest.raises(RuntimeError, match="1 failed"):
         day.run(tmp_path)
     rows = read_history(history_path(tmp_path, RID))
-    assert len(rows) == 12 and all((r, "0959") in rows for r in (RID, OTHER))
+    assert len(rows) == 14 and all((r, "0959") in rows for r in (RID, OTHER))
 
 
 def test_skip_late_response_at_shutdown(tmp_path):
@@ -219,7 +255,7 @@ def test_custom_settings_and_invalid_offsets(tmp_path):
         tmp_path, replace(SETTINGS, entry_minutes_before=[40], odds_minutes_before=[15])
     )
     assert ("entry", RID, "09:20") in day.calls
-    assert day.quotes() == ["09:45"]
+    assert day.quotes() == ["09:45", "10:20"]
     for bad in ("[0]", "[false]", "[5,5]"):
         path = tmp_path / "live.toml"
         path.write_text(CONFIG.read_text().replace("[50]", bad))
@@ -240,7 +276,15 @@ def test_live_command(monkeypatch, tmp_path):
 def test_start_after_opening_minute_does_not_backfill(tmp_path):
     day = Day({RID: time(9, 30)}, "08:31")
     day.run(tmp_path)
-    assert day.quotes() == ["09:00", "09:20", "09:25", "09:26", "09:28", "09:29"]
+    assert day.quotes() == [
+        "09:00",
+        "09:20",
+        "09:25",
+        "09:26",
+        "09:28",
+        "09:29",
+        "09:50",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -259,3 +303,80 @@ def test_cancellation_drops_even_same_slot_odds(tmp_path, check, quotes):
     day.run(tmp_path)
     assert day.quotes() == quotes
     assert day.calls[-1] == ("entry", RID, check)
+
+
+def test_result_unpublished_does_not_discard_entry_or_block_other_results(tmp_path):
+    day = Day({RID: time(10), OTHER: time(10)})
+    day.exceptions["result", RID, "10:20"] = ks.DataNotFoundError(
+        "result", RID, "not published"
+    )
+    day.run(tmp_path)
+    path = partition(tmp_path, 2026, 12)
+    assert summary(path)["pending_results"] == [RID]
+    rows = read_rows(path)
+    assert rows[RID]["runners"][0].as_py()[0]["rank"] is None
+    assert rows[OTHER]["runners"][0].as_py()[0]["rank"] == 1
+    quotes = read_history(history_path(tmp_path, RID))
+    assert len(quotes) == 16 and (RID, "1000") in quotes
+
+
+def test_result_cutoff_and_restart_after_post(tmp_path):
+    day = Day({RID: time(16, 30), OTHER: time(16, 40)}, "16:42")
+    day.run(tmp_path)
+    assert [c for c in day.calls if c[0] == "result"] == [("result", RID, "16:50")]
+    assert day.current == at("16:50")
+    assert day.quotes() == ["16:50"] and day.quotes(OTHER) == []
+
+
+def test_result_lower_priority_than_odds_and_entry_same_minute(tmp_path):
+    late = "2026121309050401"
+    day = Day({RID: time(9, 40), OTHER: time(10, 1), late: time(10, 50)})
+    day.run(tmp_path)
+    assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
+        ("odds", OTHER),
+        ("entry", late),
+        ("result", RID),
+        ("odds", RID),
+    ]
+    assert set(read_rows(partition(tmp_path, 2026, 12))) == {RID, OTHER, late}
+
+
+def test_result_config(tmp_path):
+    day = Day({RID: time(10)})
+    day.run(tmp_path, replace(SETTINGS, post_race_delay_minutes=25))
+    assert day.calls[-2:] == [("result", RID, "10:25"), ("odds", RID, "10:25")]
+    path = tmp_path / "live.toml"
+    path.write_text(
+        CONFIG.read_text().replace(
+            "post_race_delay_minutes = 20", "post_race_delay_minutes = 0"
+        )
+    )
+    with pytest.raises(ValueError, match="post-race delay"):
+        live.Settings.read(path)
+
+
+@pytest.mark.parametrize("issue", ["unavailable", "stale", "empty"])
+def test_result_survives_missing_final_quote(tmp_path, issue):
+    day = Day({RID: time(10)})
+    if issue == "unavailable":
+        day.exceptions["odds", RID, "10:20"] = ks.DataNotFoundError(
+            "odds", RID, "not ready"
+        )
+    else:
+        day.post_quote_times[RID] = time(9, 59) if issue == "stale" else None
+    day.run(tmp_path)
+    path = partition(tmp_path, 2026, 12)
+    row = read_rows(path)[RID]
+    assert row["runners"][0].as_py()[0]["rank"] == 1
+    assert not row["odds"][0].is_valid
+    assert summary(path)["missing_odds"] == [RID]
+    assert len(read_history(history_path(tmp_path, RID))) == 7
+
+
+def test_result_parse_error_still_saves_post_odds(tmp_path):
+    day = Day({RID: time(15, 40)})
+    day.exceptions["result", RID, "16:00"] = ks.ParseError("invalid result")
+    with pytest.raises(RuntimeError, match="1 failed"):
+        day.run(tmp_path)
+    assert (RID, "1540") in read_history(history_path(tmp_path, RID))
+    assert summary(partition(tmp_path, 2026, 12))["pending_results"] == [RID]
