@@ -34,9 +34,7 @@ def main():
     weekly = commands.add_parser(
         "weekly", help="Collect published entries and horses through JST today + 7 days"
     )
-    live = commands.add_parser(
-        "live", help="Collect today's entries, odds and results (JST)"
-    )
+    live = commands.add_parser("live", help="Run today's entry and odds schedule (JST)")
     live.add_argument(
         "--config", type=Path, default=Path(__file__).with_name("live.toml")
     )

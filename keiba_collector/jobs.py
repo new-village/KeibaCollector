@@ -42,9 +42,7 @@ def save_month(path, rows, info, pending):
     )
 
 
-def store_entities(
-    root, client, source, entity_ids, *, skip_unpublished=False, protect_results=False
-):
+def store_entities(root, client, source, entity_ids, *, skip_unpublished=False):
     """Fetch keyed race cards or horse starts and group updates by month."""
     months = defaultdict(list)
     profiles = []
@@ -72,21 +70,21 @@ def store_entities(
                         race.get("race_date"),
                     )
                     continue
-                months[race["race_id"][:6]].append((source, race, [runner]))
+                months[race["race_id"][:6]].append((race, [runner]))
         else:
             race, runners = data
             if race["race_id"] != entity_id:
                 raise ValueError(f"Inconsistent {source}: {entity_id}")
-            months[entity_id[:6]].append((source, race, runners))
+            months[entity_id[:6]].append((race, runners))
             horse_ids.update(r["horse_id"] for r in runners if r.get("horse_id"))
 
-    save_races(root, months, protect_results=source == "horse" or protect_results)
+    save_races(root, source, months)
     if profiles:
         replace_horses(root, profiles)
     return horse_ids
 
 
-def save_races(root, months, *, protect_results=False):
+def save_races(root, source, months):
     """Apply already fetched records without a second request to JRA."""
     for ym, records in months.items():
         year, month = int(ym[:4]), int(ym[4:])
@@ -103,7 +101,7 @@ def save_races(root, months, *, protect_results=False):
             info = summary(path)
         pending = set(info.get("pending_results", []))
         if path.exists():
-            if protect_results:
+            if source == "horse":
                 # Read only the key column before loading a month of nested odds.
                 with pq.ParquetFile(path) as file:
                     complete = (
@@ -111,14 +109,14 @@ def save_races(root, months, *, protect_results=False):
                         - pending
                     )
                 records = [
-                    (source, race, runners)
-                    for source, race, runners in records
+                    (race, runners)
+                    for race, runners in records
                     if race["race_id"] not in complete
                 ]
                 if not records:
                     continue
             rows = read_rows(path)
-        for source, race, runners in records:
+        for race, runners in records:
             rid = race["race_id"]
             if rid not in rows:
                 info["closed"] = False
@@ -292,12 +290,7 @@ def weekly(root: Path):
                 if offset == 1:
                     tomorrow.add(rid)
         horse_ids = store_entities(
-            root,
-            client,
-            "entry",
-            sorted(ids),
-            skip_unpublished=True,
-            protect_results=True,
+            root, client, "entry", sorted(ids), skip_unpublished=True
         )
         failures = collect_advance_odds(root, client, sorted(tomorrow))
         fetch_horses(root, client, horse_ids)
