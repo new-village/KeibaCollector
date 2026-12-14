@@ -108,6 +108,8 @@ def test_cards_and_details(api):
         "/races/2025023005010101",
         "/races/123",
         "/races/202506010501010a",
+        "/races/20250601X0000000",
+        "/races/20250230XLW5Q23W",
         "/stats?month=6",
         "/stats/daily?year=2025&month=0",
         "/stats/monthly?year=25",
@@ -126,6 +128,8 @@ def test_counts_and_periods(api, tmp_path):
     assert api.get("/stats").json()["distinct_horses"] == 3
     assert api.get("/stats?year=2025&month=6").json() == {
         "races": 4,
+        "jra_races": 4,
+        "synthetic_races": 0,
         "results": 2,
         "pending": 2,
         "runners": 5,

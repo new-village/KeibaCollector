@@ -9,12 +9,15 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from pydantic import BaseModel
 
+from .ids import is_synthetic
 from .odds import JST
 from .storage import collection_metadata
 
 
 class Counts(BaseModel):
     races: int
+    jra_races: int
+    synthetic_races: int
     results: int
     pending: int
     runners: int
@@ -68,6 +71,7 @@ class Storage(Size):
 @dataclass
 class Totals:
     races: int = 0
+    synthetic_races: int = 0
     runners: int = 0
     payouts: int = 0
     no_horse_id: int = 0
@@ -82,6 +86,7 @@ class Totals:
 
     def add(self, other):
         self.races += other.races
+        self.synthetic_races += other.synthetic_races
         self.runners += other.runners
         self.payouts += other.payouts
         self.no_horse_id += other.no_horse_id
@@ -97,8 +102,10 @@ class Totals:
     def counts(self, profiles):
         return Counts(
             races=self.races,
+            jra_races=self.races - self.synthetic_races,
+            synthetic_races=self.synthetic_races,
             results=len(self.results),
-            pending=len(self.race_ids - self.results),
+            pending=sum(not is_synthetic(r) for r in self.race_ids - self.results),
             runners=self.runners,
             distinct_horses=len(self.horse_ids),
             registered_horses=len(self.horse_ids & profiles),
@@ -147,7 +154,9 @@ def result_days(path, revision):
         day = days[rid[:8]]
         day.races += 1
         day.race_ids.add(rid)
-        if rid not in pending:
+        if is_synthetic(rid):
+            day.synthetic_races += 1
+        elif rid not in pending:
             day.results.add(rid)
             if rid in missing_odds:
                 day.missing_odds.add(rid)
@@ -223,7 +232,7 @@ def quality(root, year, month, limit):
     registered, duplicate_horses = profiles(root)
     # Do not flag today's cards or future races as failed results.
     today = datetime.now(JST).strftime("%Y%m%d")
-    past = {rid for rid in totals.race_ids if rid[:8] < today}
+    past = {rid for rid in totals.race_ids if rid[:8] < today and not is_synthetic(rid)}
     expected = past | totals.results | totals.missing_results
     return Quality(
         results=coverage(expected, expected - totals.results, limit),

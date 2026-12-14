@@ -9,6 +9,7 @@ import keibascraper as ks
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .ids import JRA, is_synthetic
 from .merge import apply_race, with_column
 from .odds import fetch_odds, ingest_odds, save_history
 from .storage import MARKETS, partition, publish, read_rows, replace_horses, summary
@@ -47,12 +48,17 @@ def today() -> date:
 def save_month(path, rows, info, pending):
     ordered = [rows[rid] for rid in sorted(rows)]
     info["pending_results"] = sorted(pending)
+    info["synthetic_races"] = sum(is_synthetic(rid) for rid in rows)
     info["runners"] = sum(len(r["runners"][0].values) for r in ordered)
     info["missing_odds"] = [
         rid
         for rid in sorted(rows)
-        if rid not in pending and not rows[rid]["odds"][0].is_valid
+        if not is_synthetic(rid)
+        and rid not in pending
+        and not rows[rid]["odds"][0].is_valid
     ]
+    # Both counts are derived from the physical row count on read.
+    info.pop("jra_races", None)
     info.pop("races", None)
     publish(path, ordered, info)
     logger.info(
@@ -81,6 +87,8 @@ def store_entities(
     profiles = []
     horse_ids = set()
     for entity_id in dict.fromkeys(entity_ids):
+        if source != "horse" and not JRA.fullmatch(entity_id):
+            raise ValueError(f"Expected a JRA race ID: {entity_id}")
         try:
             data = client.load(source, entity_id)
         except ks.KeibaScraperError as exc:
@@ -101,11 +109,17 @@ def store_entities(
                     raise ValueError(f"Inconsistent horse history: {entity_id}")
                 if not race["race_id"]:
                     logger.warning(
-                        "Skipping history without race_id: horse=%s date=%s",
+                        "Skipping history without race_id: horse=%s date=%s place=%s race=%s",
                         entity_id,
                         race.get("race_date"),
+                        race.get("place"),
+                        race.get("race_name"),
                     )
                     continue
+                if not (
+                    JRA.fullmatch(race["race_id"]) or is_synthetic(race["race_id"])
+                ):
+                    raise ValueError(f"Invalid history ID: {race['race_id']}")
                 months[race["race_id"][:6]].append((source, race, [runner]))
         else:
             race, runners = data
@@ -148,10 +162,11 @@ def save_races(root, months, *, protect_results=False, post_odds=None):
             if protect_results:
                 # Read only the key column before loading a month of nested odds.
                 with pq.ParquetFile(path) as file:
-                    complete = (
-                        set(file.read(columns=["race_id"])["race_id"].to_pylist())
-                        - pending
-                    )
+                    complete = {
+                        rid
+                        for rid in file.read(columns=["race_id"])["race_id"].to_pylist()
+                        if not is_synthetic(rid)
+                    } - pending
                 records = [
                     (source, race, runners)
                     for source, race, runners in records
@@ -162,7 +177,7 @@ def save_races(root, months, *, protect_results=False, post_odds=None):
             rows = read_rows(path)
         for source, race, runners in records:
             rid = race["race_id"]
-            if rid not in rows:
+            if rid not in rows and not is_synthetic(rid):
                 info["closed"] = False
             apply_race(rows, source, race, runners)
             if source == "result":
@@ -180,7 +195,7 @@ def save_races(root, months, *, protect_results=False, post_odds=None):
                 pending.discard(rid)
                 if rid in info["missing"]:
                     info["missing"].remove(rid)
-            else:
+            elif not is_synthetic(rid):
                 # The replacement is no longer a complete result.
                 pending.add(rid)
         save_month(path, rows, info, pending)
@@ -217,7 +232,11 @@ def collect_month(
         ):
             logger.info("Already complete %s", path)
             with pq.ParquetFile(path) as file:
-                runners = file.read(columns=["runners"])["runners"]
+                # A historical start alone must not expand the requested JRA cohort.
+                table = file.read(columns=["race_id", "runners.list.element.horse_id"])
+                runners = table.filter(
+                    [not is_synthetic(r) for r in table["race_id"].to_pylist()]
+                )["runners"]
                 return {
                     hid
                     for chunk in runners.chunks
@@ -231,10 +250,10 @@ def collect_month(
     except ks.KeibaScraperError as exc:
         failures.record("race_list", f"{year}-{month:02}", exc)
         return set()
-    if any(len(r) != 16 or not r.startswith(f"{year}{month:02}") for r in ids):
+    if any(not JRA.fullmatch(r) or not r.startswith(f"{year}{month:02}") for r in ids):
         raise ValueError(f"Invalid race list for {year}-{month:02}")
     ids = [r for r in ids if r[:8] < cutoff.strftime("%Y%m%d")]
-    if rows.keys() - pending - set(ids):
+    if any(not is_synthetic(rid) for rid in rows.keys() - pending - set(ids)):
         raise ValueError(f"Calendar lost previously saved races: {path}")
 
     observations = []
@@ -349,7 +368,7 @@ def weekly(root: Path):
         for offset in range(8):
             day = start + timedelta(days=offset)
             for rid in client.race_list(day.year, day.month, day.day):
-                if len(rid) != 16 or not rid.startswith(day.strftime("%Y%m%d")):
+                if not JRA.fullmatch(rid) or not rid.startswith(day.strftime("%Y%m%d")):
                     raise ValueError(f"Invalid race list for {day}")
                 ids.add(rid)
                 if offset == 1:

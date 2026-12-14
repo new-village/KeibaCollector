@@ -10,6 +10,7 @@ import keibascraper as ks
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .ids import JRA
 from .storage import MARKETS, SCHEMA, write_table
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ def history_path(root: Path, rid: str) -> Path:
 
 def fetch_odds(client, rid):
     """Return a single-row Arrow table, or None before the first usable quote."""
+    if not JRA.fullmatch(rid):
+        raise ValueError(f"Expected a JRA race ID: {rid}")
     data = client.load("odds", rid)
     if (
         data.keys() != ks.OddsData.__required_keys__

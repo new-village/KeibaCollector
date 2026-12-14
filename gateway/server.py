@@ -3,6 +3,7 @@
 import hmac
 import json
 import os
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -17,6 +18,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+RACE_ID = re.compile(r"[0-9]{8}(?:[0-9]{8}|X[A-Z2-7]{7})")
 REST_PATHS = (
     "/health",
     "/stats",
@@ -90,8 +92,12 @@ def create_gateway(base: str, backend: str, key: bytes):
     async def rest(request):
         path = request.url.path
         if any(
-            not value.isascii() or not value.isdecimal()
-            for value in request.path_params.values()
+            not (
+                RACE_ID.fullmatch(value)
+                if key == "race_id"
+                else re.fullmatch(r"[0-9]{4}", value)
+            )
+            for key, value in request.path_params.items()
         ):
             return JSONResponse({"detail": "Invalid ID"}, status_code=422)
         params = {
@@ -140,9 +146,9 @@ def create_gateway(base: str, backend: str, key: bytes):
 
     @mcp.tool(annotations=READ_ONLY)
     def race_detail(race_id: str):
-        """16桁のレースIDからレース詳細、馬番順の出走馬、結果の有無を取得します。"""
-        if len(race_id) != 16 or not race_id.isascii() or not race_id.isdecimal():
-            raise ValueError("Expected 16 digits")
+        """数字16桁のJRA IDまたは疑似ID（YYYYMMDD＋X＋7文字）からレース詳細、馬番順の出走馬、結果の有無を取得します。"""
+        if not RACE_ID.fullmatch(race_id):
+            raise ValueError("Expected a JRA or synthetic race ID")
         return query("/races/" + race_id)
 
     @mcp.tool(annotations=READ_ONLY)
@@ -151,7 +157,7 @@ def create_gateway(base: str, backend: str, key: bytes):
         year: int | None = None,
         month: int | None = None,
     ):
-        """収集件数を全体、月別、日別で集計します。月指定には年が必要です。"""
+        """全体・月別・日別の収集件数。races は jra_races と synthetic_races の合計。月指定には年が必要です。"""
         if period == "monthly" and month is not None:
             raise ValueError("Use year only for monthly totals")
         return query(
@@ -162,7 +168,7 @@ def create_gateway(base: str, backend: str, key: bytes):
 
     @mcp.tool(annotations=READ_ONLY)
     def quality(year: int | None = None, month: int | None = None, limit: int = 100):
-        """結果・オッズ・馬の取得率、欠損 ID、重複件数を取得します。"""
+        """結果・オッズ・馬の取得率、欠損 ID、重複件数を取得します。結果・オッズの分母はJRAのみです。"""
         return query("/quality", year=year, month=month, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY)

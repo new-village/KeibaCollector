@@ -112,3 +112,35 @@ def test_backend_identity(monkeypatch):
         "Authorization": "Bearer backend-identity"
     }
     assert get.call_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "rid,valid",
+    [
+        ("20260522XLW5Q23W", True),
+        ("2025060105010101", True),
+        ("20260522XLW5Q230", False),
+        ("20260522YLW5Q23W", False),
+        ("20260522XLW5Q23", False),
+        ("20260522XLW5Q23w", False),
+    ],
+)
+def test_detail_id_rules(gateway, rid, valid):
+    client, backend = gateway
+    path = f"/races/{rid}"
+    assert client.get(path, headers=AUTH).status_code == (200 if valid else 422)
+    response = client.post(
+        "/mcp",
+        headers={**ACCEPT, **AUTH},
+        json={
+            **MCP,
+            "method": "tools/call",
+            "params": {"name": "race_detail", "arguments": {"race_id": rid}},
+        },
+    )
+    assert response.json()["result"]["isError"] is not valid
+    if valid:
+        assert backend.call_count == 2
+        backend.assert_called_with(API, path, {})
+    else:
+        backend.assert_not_called()

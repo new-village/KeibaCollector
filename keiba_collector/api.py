@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi import Path as PathParam
 
 from . import races, stats
+from .ids import READ_PATTERN
 from .odds import HISTORY
 from .storage import HORSE_SCHEMA, SCHEMA, partition, summary
 
@@ -49,9 +50,9 @@ def create_app(root: Path) -> FastAPI:
 
     @app.get("/races/{race_id}", tags=["races"])
     def get_race(
-        race_id: Annotated[str, PathParam(pattern=r"^[0-9]{16}$")],
+        race_id: Annotated[str, PathParam(pattern=READ_PATTERN)],
     ) -> races.RaceDetail:
-        """レース詳細と馬番順の出走馬を返します。has_result は result の保存有無です。"""
+        """JRA ID または疑似IDでレース詳細と馬番順の出走馬を返します。has_result は result の保存有無です。"""
         try:
             day = date.fromisoformat(race_id[:8])
         except ValueError:
@@ -149,6 +150,8 @@ def create_app(root: Path) -> FastAPI:
         return {
             "year": year,
             "races": sum(m["races"] for m in months),
+            "jra_races": sum(m["jra_races"] for m in months),
+            "synthetic_races": sum(m["synthetic_races"] for m in months),
             "months": months,
         }
 

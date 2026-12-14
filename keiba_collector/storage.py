@@ -87,10 +87,12 @@ def collection_metadata(file: pq.ParquetFile) -> dict:
     """Read collection flags from the same snapshot as the projected columns."""
     if not compatible(file.schema_arrow):
         raise ValueError("Unexpected results schema")
-    return {
-        **json.loads(file.metadata.metadata[b"collection"]),
-        "races": file.metadata.num_rows,
-    }
+    info = json.loads(file.metadata.metadata[b"collection"])
+    # Files written before 4.0.5 only contain JRA IDs.
+    info["races"] = file.metadata.num_rows
+    info.setdefault("synthetic_races", 0)
+    info["jra_races"] = info["races"] - info["synthetic_races"]
+    return info
 
 
 def summary(path: Path) -> dict:

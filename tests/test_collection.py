@@ -237,3 +237,83 @@ def test_other_jobs_still_raise_horse_parse_errors(tmp_path, client):
     client.load = fail
     with pytest.raises(ks.ParseError):
         batch.fetch_horses(tmp_path, client, ["2018100961"])
+
+
+def test_synthetic_history_does_not_reopen_or_expand_a_month(
+    tmp_path, client, monkeypatch
+):
+    rid = "20250601XLW5Q23W"
+    other = "20250602XQP3K7JC"
+    horse_ids = ["0000000002", "0000000003"]
+    load = client.load
+
+    def fetch(kind, key):
+        if kind != "horse" or key not in horse_ids:
+            return load(kind, key)
+        return {"horse_id": key}, [
+            (
+                {"race_id": r, "place": "園田"},
+                {"race_id": r, "horse_id": key, "rank": rank},
+            )
+            for r in (rid, other)
+        ]
+
+    monkeypatch.setattr(client, "load", fetch)
+    rank = 1
+    batch.store_entities(tmp_path, client, "horse", horse_ids[:1])
+    # A calendar contains only JRA races. It must preserve pre-existing synthetic rows.
+    batch.history(tmp_path, 2025, 6)
+    batch.store_entities(tmp_path, client, "horse", horse_ids[1:])
+    rank = 2
+    batch.store_entities(tmp_path, client, "horse", horse_ids[1:])
+    client.events.clear()
+    monkeypatch.setattr(client, "race_list", lambda *args: pytest.fail("reopened"))
+    batch.history(tmp_path, 2025, 6)
+    assert client.events == [("horse", "0000000001")]
+    info = summary(partition(tmp_path, 2025, 6))
+    assert info["closed"]
+    assert info["pending_results"] == info["missing"] == info["missing_odds"] == []
+    with TestClient(create_app(tmp_path)) as api:
+        report = api.get("/results/2025").json()
+        for counts in [
+            report,
+            info,
+            api.get("/stats").json(),
+            api.get("/stats/monthly").json()[0],
+        ]:
+            assert (
+                counts["races"],
+                counts["jra_races"],
+                counts["synthetic_races"],
+            ) == (4, 2, 2)
+        day = api.get("/stats/daily").json()[1]
+        assert day["synthetic_races"] == 1 and day["jra_races"] == 0
+        assert day["pending"] == day["results"] == day["races_with_odds"] == 0
+        assert api.get("/stats").json()["runners"] == 6
+        quality = api.get("/quality").json()
+        for metric in ("results", "odds"):
+            assert quality[metric]["expected"] == 2
+            assert quality[metric]["coverage_pct"] == 100
+        assert not any(quality["duplicates"].values())
+        cards = api.get("/races?date=2025-06-02").json()
+        assert cards["count"] == 1
+        assert not cards["races"][0]["has_result"]
+        detail = api.get(f"/races/{other}").json()
+        assert not detail["has_result"]
+        assert [(r["horse_id"], r["rank"]) for r in detail["runners"]] == list(
+            zip(horse_ids, [1, 2])
+        )
+
+
+def test_synthetic_ids_never_requested_from_jra(tmp_path, client, monkeypatch):
+    rid = "20250601XLW5Q23W"
+    monkeypatch.setattr(client, "race_list", lambda *args: [rid])
+    for job, args in [
+        (batch.entry, [rid]),
+        (batch.odds, [rid]),
+        (batch.history, [2025, 6]),
+        (batch.weekly, []),
+    ]:
+        with pytest.raises(ValueError):
+            job(tmp_path, *args)
+    assert not client.events

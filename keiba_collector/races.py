@@ -8,6 +8,7 @@ import keibascraper as ks
 import pyarrow.parquet as pq
 from pydantic import BaseModel
 
+from .ids import is_synthetic
 from .storage import SCHEMA, collection_metadata, partition
 
 
@@ -63,7 +64,7 @@ def race_rows(root: Path, day: date, race_id: str | None = None):
         row["race_date"] = row["race_date"] or day
         if row["race_time"] is not None:
             row["race_time"] = row["race_time"].strftime("%H:%M")
-        row["has_result"] = rid not in pending
+        row["has_result"] = not is_synthetic(rid) and rid not in pending
         rows.append(row)
     return rows
 
