@@ -69,18 +69,23 @@ curl -fsS -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/h
 
 [収集ジョブの実行例](../README.md#cloud-run-での実行) を参照してください。タイムアウトは過去データ取得が72時間、週間出馬表が4時間、当日収集が9時間、個別の出馬表・オッズが各10分です。Cloud Run タスクの自動リトライは無効です。実行時間、ストレージ、イメージ保管などに料金が発生する場合があります。
 
-## Google ログインと Muse 連携
+## API キーで Muse に接続
 
-`keiba-collector-oauth` は独立した Cloud Run サービスです。Google アカウント固有の `sub` を照合し、許可したユーザーにだけ読み取り用の OAuth アクセストークンを発行します。要求する Google スコープは `openid` だけです。API キーは使用しません。個別の Google 認証情報をチャットやリポジトリに貼り付けないでください。
+`keiba-collector-gateway` は読み取り専用の REST と MCP（Streamable HTTP）を提供します。Muse のカスタムコネクターにはゲートウェイの URL に `/mcp` を付けて設定し、キーは認証情報の専用入力欄に保存します。通常のチャット、URL、ソースコードには入れないでください。
 
-- 接続確認はゲートウェイの `/` を開き、Google ログインと同意を行います。成功すると `/stats` の結果を表示します。
-- Muse ではカスタムコネクターの接続先に `https://<ゲートウェイのホスト名>/mcp` を指定します。Streamable HTTP、OAuth 認可コード方式、PKCE S256、動的クライアント登録を使います。許可する戻り先は Muse の `https://agent.meta.ai/api/hatch/oauth/callback` と自身の `/connected` に限定しています。戻り先が異なる場合は事前に確認が必要です。
-- ツールは `statistics`、`list_races`、`race_detail`、`quality`、`storage`、`schema` です。REST でも同じゲートウェイが発行したトークンを `Authorization: Bearer` で指定し、[参照API](../README.md#参照api) の JSON を取得できます。OAuth のメタデータは `/.well-known/oauth-authorization-server` と `/.well-known/oauth-protected-resource/mcp` で確認できます。
-- ゲートウェイの認証開始画面と OAuth プロトコルに必要な経路は外部から利用できます。データ経路はトークンを検証し、固定された参照先にだけ、専用サービスアカウントの ID トークンで GET を送ります。`keiba-collector-api` の IAM 認証は維持します。
+- `X-API-Key: <キー>` を指定します。Bearer 形式のみ対応のクライアントでは `Authorization: Bearer <キー>` を使えます。どちらか片方だけを送ってください。
+- MCP のツールは `statistics`、`list_races`、`race_detail`、`quality`、`storage`、`schema` です。同じホストの [REST API](../README.md#参照api) と `/openapi.json` にもキーが必要です。
+- ゲートウェイはリクエストごとにキーを検証します。内部 API は引き続き IAM 認証を必須とし、ゲートウェイのサービスアカウントで GET のみを送ります。クライアントのキーは転送しません。
 
-### 構築と更新
+### 構築とキーの交換
 
-1. Google Auth Platform でウェブアプリ用クライアントを作成します。承認済みリダイレクト URI は `https://keiba-collector-oauth-PROJECT_NUMBER.asia-northeast1.run.app/auth/callback` の1件です。ダウンロードした JSON は Secret Manager の `keiba-collector-oauth` に登録します。
-2. 同名の専用サービスアカウントに、このシークレットの `roles/secretmanager.secretAccessor` と、参照 API サービス上の `roles/run.invoker` を付与します。ジョブや収集バケットの権限は不要です。
-3. 認証状態専用の非公開バケット `gs://$PROJECT_ID-keiba-collector-oauth` に限り同アカウントに `roles/storage.objectUser` を付与します。FastMCP の暗号化ストアをマウントし、[ライフサイクル設定](oauth-lifecycle.json)で古いオブジェクトを削除します。クライアントシークレットの交換時は再認証が必要です。
-4. GitHub Actions のイメージ公開後、許可するアカウントの検証済み Google ID トークンの `sub` を環境変数 `GOOGLE_SUBJECT` に設定し、`PROJECT_ID`、必要に応じて `SECRET_VERSION`（既定 1）を設定して `./cloud/deploy-oauth.sh "$(git rev-parse HEAD)"` を実行します。許可先を変更するときはシークレットと保存済みの認証状態も切り替えてください。
+1. `PROJECT_ID` を設定します。Secret Manager の `keiba-collector-api-key` に、暗号学的な乱数32バイト以上から生成した URL セーフな文字列を保存します。初回は以下のように作成できます。
+
+```bash
+python3 -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(32))' | \
+  gcloud secrets create keiba-collector-api-key --project="$PROJECT_ID" --replication-policy=automatic --data-file=-
+```
+
+2. 専用サービスアカウント `keiba-collector-gateway` に、このシークレットの `roles/secretmanager.secretAccessor` と参照 API サービス上の `roles/run.invoker` を付与します。収集バケットやジョブへの権限は不要です。
+3. GitHub Actions がイメージを登録した後、`SECRET_VERSION=1 ./cloud/deploy-gateway.sh "$(git rev-parse HEAD)"` でゲートウェイだけを更新します。キーは起動時にマウントされたファイルから読み取ります。
+4. キーに自動の有効期限はありません。交換する際はシークレットに新しいバージョンを追加し、`SECRET_VERSION` にその番号を指定して再デプロイします。接続先のキーも更新し、新版の疎通確認後に旧バージョンを無効化してください。

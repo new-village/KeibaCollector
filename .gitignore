@@ -9,4 +9,4 @@ data/
 .DS_Store
 gha-creds-*.json
 
-client_secret_*.json
+api-key.txt

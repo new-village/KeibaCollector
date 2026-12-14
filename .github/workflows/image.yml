@@ -42,7 +42,7 @@ jobs:
           echo "number=${TARGET#*:}" >> "$GITHUB_OUTPUT"
           echo "IMAGE=asia-northeast1-docker.pkg.dev/${TARGET%:*}/keiba-collector/app:$GITHUB_SHA" >> "$GITHUB_ENV"
       - run: docker build --platform linux/amd64 -t "$IMAGE" .
-      - run: docker build --platform linux/amd64 -t "${IMAGE%/app:*}/oauth:$GITHUB_SHA" gateway
+      - run: docker build --platform linux/amd64 -t "${IMAGE%/app:*}/gateway:$GITHUB_SHA" gateway
       - uses: google-github-actions/auth@v3
         with:
           project_id: ${{ steps.target.outputs.project }}
@@ -51,4 +51,4 @@ jobs:
       - run: |
           gcloud auth configure-docker asia-northeast1-docker.pkg.dev --quiet
           docker push "$IMAGE"
-          docker push "${IMAGE%/app:*}/oauth:$GITHUB_SHA"
+          docker push "${IMAGE%/app:*}/gateway:$GITHUB_SHA"

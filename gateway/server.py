@@ -1,5 +1,6 @@
-"""OAuth entry point for the read-only REST API and Muse's MCP connector."""
+"""API-key protected entry point for the read-only REST API and MCP tools."""
 
+import hmac
 import json
 import os
 from pathlib import Path
@@ -10,13 +11,11 @@ import requests
 import uvicorn
 from anyio import to_thread
 from fastmcp import FastMCP
-from fastmcp.server.auth.providers.google import GoogleProvider
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
-from mcp.server.auth.provider import AuthorizeError, RegistrationError, TokenError
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse, Response
 
-MUSE_CALLBACK = "https://agent.meta.ai/api/hatch/oauth/callback"
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 REST_PATHS = (
     "/health",
@@ -33,66 +32,41 @@ REST_PATHS = (
 )
 
 
-class CollectorAuth(GoogleProvider):
-    """Only the configured Google subject can receive or use a grant."""
+class RequireAPIKey:
+    """Authenticate before routing, including discovery, errors and MCP sessions."""
 
-    def __init__(self, base, client, subject, *, store=None):
-        if not subject.isdecimal() or not client["client_secret"]:
-            raise ValueError("Missing Google identity or OAuth configuration")
-        self.subject = subject
-        self.google_client_id = client["client_id"]
-        self.callbacks = (MUSE_CALLBACK, base + "/connected")
-        super().__init__(
-            client_id=self.google_client_id,
-            client_secret=client["client_secret"],
-            base_url=base,
-            redirect_path="/auth/callback",
-            allowed_client_redirect_uris=list(self.callbacks),
-            required_scopes=["openid"],
-            valid_scopes=["openid"],
-            enable_cimd=False,
-            forward_resource=False,
-            client_storage=store,
-            fastmcp_access_token_expiry_seconds=900,
-            fallback_refresh_token_expiry_seconds=30 * 86400,
-            client_registration_ttl_seconds=30 * 86400,
-        )
+    def __init__(self, app, *, key: bytes):
+        self.app = app
+        self.key = key
 
-    async def register_client(self, client_info):
-        uris = client_info.redirect_uris or []
-        if len(uris) != 1 or str(uris[0]) not in self.callbacks:
-            raise RegistrationError("invalid_redirect_uri", "Unapproved callback")
-        await super().register_client(client_info)
-
-    async def authorize(self, client, params):
-        if (
-            str(params.redirect_uri) not in self.callbacks
-            or params.redirect_uri not in client.redirect_uris
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        candidates = headers.getlist("x-api-key")
+        for value in headers.getlist("authorization"):
+            scheme, _, token = value.partition(" ")
+            candidates.append(token if scheme.lower() == "bearer" else "")
+        if len(candidates) != 1 or not hmac.compare_digest(
+            candidates[0].encode("latin1"), self.key
         ):
-            raise AuthorizeError("invalid_request", "Unapproved callback")
-        if set(params.scopes or []) - {"openid"}:
-            raise AuthorizeError("invalid_scope", "Only openid is supported")
-        return await super().authorize(client, params)
-
-    async def _extract_upstream_claims(self, idp_tokens):
-        # Check Google's signature, issuer, audience and expiry before issuing a grant.
-        try:
-            claims = await to_thread.run_sync(
-                id_token.verify_oauth2_token,
-                idp_tokens["id_token"],
-                GoogleRequest(),
-                self.google_client_id,
+            response = JSONResponse(
+                {"detail": "API key required"},
+                status_code=401,
+                headers={
+                    "Cache-Control": "no-store",
+                    "WWW-Authenticate": 'ApiKey realm="KeibaCollector"',
+                },
             )
-        except (ValueError, KeyError) as exc:
-            raise TokenError("invalid_grant", "Invalid Google identity") from exc
-        if claims.get("sub") != self.subject:
-            raise TokenError("invalid_grant", "Account not authorized")
-
-    async def load_access_token(self, token):
-        identity = await super().load_access_token(token)
-        if identity and identity.claims.get("sub") == self.subject:
-            return identity
-        return None
+            await response(scope, receive, send)
+            return
+        clean = [
+            (name, value)
+            for name, value in scope["headers"]
+            if name.lower() not in (b"authorization", b"x-api-key")
+        ]
+        await self.app({**scope, "headers": clean}, receive, send)
 
 
 def read_backend(backend, path, params):
@@ -107,44 +81,25 @@ def read_backend(backend, path, params):
     )
 
 
-def create_gateway(base, backend, auth):
-    mcp = FastMCP("KeibaCollector", auth=auth)
+def create_gateway(base: str, backend: str, key: bytes):
+    if len(key) < 32 or not key.isascii() or any(c <= 32 or c >= 127 for c in key):
+        raise ValueError("A strong non-empty gateway key is required")
+    mcp = FastMCP("KeibaCollector")
     host = urlsplit(base).netloc
-    page = Path(__file__).with_name("index.html").read_text()
-
-    @mcp.custom_route("/", methods=["GET"])
-    @mcp.custom_route("/connected", methods=["GET"])
-    async def home(request):
-        return HTMLResponse(
-            page,
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "Content-Security-Policy": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
-            },
-        )
 
     async def rest(request):
-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not token
-            or not await auth.verify_token(token)
-        ):
-            return JSONResponse(
-                {"detail": "OAuth required"},
-                status_code=401,
-                headers={
-                    "WWW-Authenticate": f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'
-                },
-            )
         path = request.url.path
         if any(
             not value.isascii() or not value.isdecimal()
             for value in request.path_params.values()
         ):
             return JSONResponse({"detail": "Invalid ID"}, status_code=422)
-        return await to_thread.run_sync(proxy, path, dict(request.query_params))
+        params = {
+            k: v
+            for k, v in request.query_params.items()
+            if k in {"date", "year", "month", "limit"}
+        }
+        return await to_thread.run_sync(proxy, path, params)
 
     def proxy(path, params):
         try:
@@ -153,6 +108,15 @@ def create_gateway(base, backend, auth):
             return JSONResponse({"detail": "API unavailable"}, status_code=502)
         if response.status_code not in (200, 404, 422):
             return JSONResponse({"detail": "API unavailable"}, status_code=502)
+        if path == "/openapi.json" and response.status_code == 200:
+            schema = response.json()
+            schema.setdefault("components", {})["securitySchemes"] = {
+                "APIKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+                "BearerKey": {"type": "http", "scheme": "bearer"},
+            }
+            schema["security"] = [{"APIKey": []}, {"BearerKey": []}]
+            schema["servers"] = [{"url": base}]
+            return JSONResponse(schema, headers={"Cache-Control": "no-store"})
         return Response(
             response.content,
             media_type="application/json",
@@ -211,7 +175,7 @@ def create_gateway(base, backend, auth):
         """データごとの一意キーと項目の型を取得します。"""
         return query("/schema")
 
-    return mcp.http_app(
+    app = mcp.http_app(
         path="/mcp",
         stateless_http=True,
         json_response=True,
@@ -219,17 +183,14 @@ def create_gateway(base, backend, auth):
         allowed_origins=[base],
         max_request_body_size=65536,
     )
+    app.add_middleware(RequireAPIKey, key=key)
+    return app
 
 
 if __name__ == "__main__":
-    base = os.environ["GATEWAY_URL"]
-    backend = os.environ["API_URL"]
-    client = json.loads(Path("/secrets/client.json").read_text())["web"]
-    if client["redirect_uris"] != [base + "/auth/callback"]:
-        raise ValueError("OAuth redirect does not match the gateway")
-    provider = CollectorAuth(base, client, os.environ["GOOGLE_SUBJECT"])
+    key = Path("/secrets/api-key").read_bytes().strip()
     uvicorn.run(
-        create_gateway(base, backend, provider),
+        create_gateway(os.environ["GATEWAY_URL"], os.environ["API_URL"], key),
         host="0.0.0.0",
         port=int(os.environ.get("PORT", "8080")),
         access_log=False,
