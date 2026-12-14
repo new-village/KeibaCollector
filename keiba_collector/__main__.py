@@ -44,6 +44,11 @@ def main():
     history.add_argument(
         "month", metavar="MM", nargs="?", type=numeric("0[1-9]|1[0-2]", "01-12")
     )
+    history.add_argument(
+        "--quick-load",
+        action="store_true",
+        help="Skip horse profiles and history for horse IDs already in horses/data.parquet",
+    )
     weekly = commands.add_parser(
         "weekly", help="Collect published entries and horses through JST today + 7 days"
     )
@@ -92,11 +97,11 @@ def main():
             if args.month is not None:
                 history.error("--previous-month cannot be combined with MM")
             last = jobs.today().replace(day=1) - timedelta(days=1)
-            jobs.history(args.data_dir, last.year, last.month)
+            year, month = last.year, last.month
         else:
-            jobs.history(
-                args.data_dir, int(args.year), int(args.month) if args.month else None
-            )
+            year = int(args.year)
+            month = int(args.month) if args.month else None
+        jobs.history(args.data_dir, year, month, quick_load=args.quick_load)
     elif args.command == "weekly":
         jobs.weekly(args.data_dir)
     elif args.command == "live":

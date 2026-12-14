@@ -308,7 +308,9 @@ def collect_month(
     }
 
 
-def history(root: Path, year: int, month: int | None = None):
+def history(
+    root: Path, year: int, month: int | None = None, *, quick_load: bool = False
+):
     cutoff = today()
     if (year, month or 1) > (cutoff.year, cutoff.month):
         raise ValueError("Specify a past or current period (JST)")
@@ -324,6 +326,21 @@ def history(root: Path, year: int, month: int | None = None):
             for target in months:
                 horse_ids.update(
                     collect_month(client, root, year, target, cutoff, failures)
+                )
+            if quick_load:
+                total = len(horse_ids)
+                # Runner IDs alone do not mean the horse request ever succeeded.
+                path = root / "horses/data.parquet"
+                if horse_ids and path.is_file():
+                    with pq.ParquetFile(path) as file:
+                        horse_ids.difference_update(
+                            file.read(columns=["horse_id"])["horse_id"].to_pylist()
+                        )
+                logger.info(
+                    "Quick load: horses=%d skipped=%d to_fetch=%d",
+                    total,
+                    total - len(horse_ids),
+                    len(horse_ids),
                 )
             fetch_horses(root, client, horse_ids, failures=failures)
     finally:

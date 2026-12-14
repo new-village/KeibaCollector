@@ -200,8 +200,9 @@ def test_history_reports_all_failures_after_collecting_horses(
     assert "invalid history" in logs[-1]["message"]
 
 
+@pytest.mark.parametrize("quick_load", [False, True])
 def test_history_reuses_complete_month_after_horse_error(
-    tmp_path, client, monkeypatch, caplog
+    tmp_path, client, monkeypatch, caplog, quick_load
 ):
     load = client.load
 
@@ -216,7 +217,7 @@ def test_history_reuses_complete_month_after_horse_error(
     client.events.clear()
     caplog.clear()
     monkeypatch.setattr(client, "load", load)
-    batch.history(tmp_path, 2025, 11)
+    batch.history(tmp_path, 2025, 11, quick_load=quick_load)
     assert client.events == [("horse", "0000000001")]
     assert not caplog.records
 
@@ -317,3 +318,37 @@ def test_synthetic_ids_never_requested_from_jra(tmp_path, client, monkeypatch):
         with pytest.raises(ValueError):
             job(tmp_path, *args)
     assert not client.events
+
+
+def test_quick_load_only_skips_saved_profiles(tmp_path, client, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    first, second = "0000000001", "0000000002"
+    batch.history(tmp_path, 2025, 1, quick_load=True)
+    assert client.events[-1] == ("horse", first)
+    assert "horses=1 skipped=0 to_fetch=1" in caplog.text
+
+    load = client.load
+
+    def with_new_horse(kind, key):
+        data = load(kind, key)
+        if kind == "result":
+            data[1].append({"race_id": key, "horse_id": second})
+        return data
+
+    monkeypatch.setattr(client, "load", with_new_horse)
+    client.events.clear()
+    batch.history(tmp_path, 2025, quick_load=True)
+    assert [kind for kind, _ in client.events] == ["result", "odds"] * 22 + ["horse"]
+    assert client.events[-1] == ("horse", second)
+    assert "horses=2 skipped=1 to_fetch=1" in caplog.text
+
+    path = tmp_path / "horses/data.parquet"
+    before = path.read_bytes()
+    client.events.clear()
+    batch.history(tmp_path, 2025, 2, quick_load=True)
+    assert client.events == []
+    assert "horses=2 skipped=2 to_fetch=0" in caplog.text
+    assert path.read_bytes() == before
+
+    batch.history(tmp_path, 2025, 2)
+    assert client.events == [("horse", first), ("horse", second)]

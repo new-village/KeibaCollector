@@ -8,7 +8,7 @@ KeibaCollector は、[KeibaScraper 4.0.5](https://github.com/new-village/KeibaSc
 
 | 処理 | Cloud Run Job | 引数 | 取得する API と順序 |
 |---|---|---|---|
-| 過去データ取得 | `keiba-collector-history` | `YYYY`、`YYYY,MM` または `--previous-month` | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
+| 過去データ取得 | `keiba-collector-history` | `YYYY`、`YYYY,MM` または `--previous-month`。いずれも `--quick-load` を追加可能 | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
 | 今後1週間の出馬表取得 | `keiba-collector-weekly` | なし | 公開済みの `entry` → 翌日分の `odds` → `horse` |
 | 開催当日の収集 | `keiba-collector-live` | なし | 全会場の発走時刻に合わせて `entry`・`odds`・`result` を取得 |
 | 出馬表更新 | `keiba-collector-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
@@ -18,6 +18,19 @@ KeibaCollector は、[KeibaScraper 4.0.5](https://github.com/new-village/KeibaSc
 - `weekly` は起動日の日本時間で今日から7日後まで、両端を含む8日分の開催日を調べます。未掲載の出馬表はスキップします。
 - `history` と `weekly` は、対象レースの馬IDを重複排除して1頭につき1回だけ `horse` を呼びます。過去走に登場する馬を再帰的に取得することはありません。
 - `RACE_ID` は数字16桁のJRAレースIDです。疑似IDは収集ジョブには指定できません。出馬表の更新には掲載中のレースを指定します。
+
+### 登録済みの馬をスキップする（history）
+
+`--quick-load` を付けると、全対象月の `result` と `odds` を通常どおり処理した後、`horses/data.parquet` の `horse_id` 列を一度だけ読み、未登録の馬だけに `horse` を実行します。出走記録に馬IDがあってもプロフィールが未保存なら取得対象です。初回などプロフィールのファイルがない場合は全頭を取得します。ログの `horses`、`skipped`、`to_fetch` で対象・スキップ・取得予定の頭数を確認できます。
+
+登録済みの馬のプロフィールと過去走は更新されません。以前スキップした地方・海外の履歴を補完するときはこのオプションを外してください。毎月の定期実行と `weekly` は従来どおり全対象馬を更新します。
+
+```bash
+python -m keiba_collector history 2025 06 --quick-load
+gcloud run jobs execute keiba-collector-history --region=asia-northeast1 --args=2025,06,--quick-load --wait
+```
+
+Cloud Run で年単位なら `--args=2025,--quick-load`、前月分なら `--args=--previous-month,--quick-load` を使います。
 
 ## 定期実行
 
@@ -69,7 +82,7 @@ Cloud Run の `history` は引数を上書きしない場合に `--previous-mont
 | `horse` | 結果未取得のみ REPLACE | 結果未取得のみ REPLACE | — | — | REPLACE |
 | `odds` | — | — | — | REPLACE | — |
 
-**`horse` の過去走と `weekly` の出馬表更新は、保存済みの `result` があるレースを丸ごと除外します。** 手動の `entry` ジョブは従来どおり指定レースを置換します。 馬プロフィールは常に更新対象です。対象期間外でも結果未取得の過去走は開催年月のファイルに保存します。JRAレースは後日 `history` で結果を取得するとその成績が反映されます。
+**`horse` の過去走と `weekly` の出馬表更新は、保存済みの `result` があるレースを丸ごと除外します。** 手動の `entry` ジョブは従来どおり指定レースを置換します。 実際に `horse` を呼んだ馬のプロフィールは毎回更新します。対象期間外でも結果未取得の過去走は開催年月のファイルに保存します。JRAレースは後日 `history` で結果を取得するとその成績が反映されます。
 
 ## 疑似レースID
 
@@ -77,7 +90,7 @@ KeibaScraper 4.0.5 から、地方・海外などJRAの結果リンクがない�
 
 - 疑似IDの行は `horse` からのみ保存し、`has_result=false` です。出走馬は取得した馬に限られます。結果・オッズの取得対象や月次の完了判定には含めません。
 - [ID生成規則](https://github.com/new-village/KeibaScraper/blob/v4.0.5/Schema.md#synthetic-race-ids) の5項目が同じ別レースは同一IDになり得ます。取り込み時は同じレースとして扱うため、出走馬を比較する際には注意してください。
-- 既存ファイルの変換は不要です。以前スキップした履歴は対象馬の次回取得時に保存します。収集済みの月を指定して `history` を再実行すると、JRAの結果とオッズが揃っている月も対象馬の履歴を更新します。
+- 既存ファイルの変換は不要です。以前スキップした履歴は対象馬の次回取得時に保存します。収集済みの月を指定して `--quick-load` なしで `history` を再実行すると、JRAの結果とオッズが揃っている月も対象馬の履歴を更新します。
 
 ## ユニークキー
 
@@ -106,7 +119,7 @@ gcloud run jobs execute keiba-collector-odds --region=asia-northeast1 --args="$R
 
 ### 再実行と欠損
 
-- `history` は保存済みの結果と月別オッズを再利用します。処理済みの月も馬IDを読み出すため、馬の取得中に停止した場合は同じ引数でやり直せます。馬プロフィールは再取得します。
+- `history` は保存済みの結果と月別オッズを再利用します。処理済みの月も馬IDを読み出すため、馬の取得中に停止した場合は同じ引数でやり直せます。通常は馬プロフィールも再取得します。`--quick-load` では未登録の馬だけを取得します。
 - 月別ファイルの `pending_results` は出馬表や過去走だけがあるJRAレース、`missing` は結果の取得に失敗したレース、`missing_odds` は結果取得済みで月別オッズがないレースです。次回の対象期間に含まれる場合に再試行します。`closed` は過去月の処理を終えたことを示し、欠損の有無は別に確認します。
 - `history` は KeibaScraper の取得エラー（未掲載・通信・解析など）があっても、成功したデータを保存し、残りの処理を続けます。`race_list` が失敗した月はスキップし、`result` が失敗した場合はそのレースのオッズも次回に回します。`odds` が失敗しても結果は保存し、`horse` が失敗しても次の馬を取得します。
 - 終了時に失敗があれば、合計件数と失敗一覧を `ERROR` で出力します。1件ごとに API 名、対象の年月・レースID・馬IDのいずれか、例外名、理由を記録します。取得エラーだけの場合は正常終了するため、収集漏れはログで確認してください。

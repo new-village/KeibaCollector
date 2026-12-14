@@ -114,6 +114,8 @@ def test_history_preserves_complete_and_adds_other_starts(
         ["history", "2025", "6"],
         ["history", "2025", "13"],
         ["weekly", RID],
+        ["weekly", "--quick-load"],
+        ["history", "--quick-load"],
         ["entry", "bad"],
         ["odds", RID, RID],
     ],
@@ -136,14 +138,16 @@ def test_invalid_cli(monkeypatch, client, args):
         (date(2026, 12, 2), ["2025", "06"], (2025, 6)),
     ],
 )
-def test_history_period(monkeypatch, tmp_path, day, args, expected):
+@pytest.mark.parametrize("quick_load", [False, True])
+def test_history_period(monkeypatch, tmp_path, day, args, expected, quick_load):
     run = MagicMock()
     monkeypatch.setattr(jobs, "history", run)
     monkeypatch.setattr(jobs, "today", lambda: day)
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    monkeypatch.setattr("sys.argv", ["keiba_collector", "history", *args])
+    flags = ["--quick-load"] if quick_load else []
+    monkeypatch.setattr("sys.argv", ["keiba_collector", "history", *args, *flags])
     main()
-    run.assert_called_once_with(tmp_path, *expected)
+    run.assert_called_once_with(tmp_path, *expected, quick_load=quick_load)
 
 
 def prices(rid, stamp=time.min, value=2.5):
