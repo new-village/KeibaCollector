@@ -1,11 +1,11 @@
-from datetime import date, time
+from datetime import date, datetime, time
 
 import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
 from keiba_collector.api import create_app
-from keiba_collector.odds import HISTORY, history_path
+from keiba_collector.odds import HISTORY, JST, history_path
 from keiba_collector.storage import (
     HORSE_SCHEMA,
     SCHEMA,
@@ -125,23 +125,32 @@ def test_counts_and_periods(api, tmp_path):
     save(tmp_path, [{"race_id": "2024120105010101", "runners": [{"horse_id": H}]}])
     rows = api.get("/stats/monthly").json()
     assert [r["month"] for r in rows] == ["2024-12", "2025-06"]
-    assert api.get("/stats").json()["distinct_horses"] == 3
+    yearly = api.get("/stats/yearly").json()
+    assert [r["year"] for r in yearly] == [2024, 2025]
+    assert [r["horses"] for r in yearly] == [1, 1]
+    assert api.get("/stats").json()["horses"] == 1
+    assert api.get("/stats").json()["earliest_race_date"] == "2024-12-01"
+    assert api.get("/stats?year=2025").json() == {
+        k: v for k, v in yearly[1].items() if k != "year"
+    }
     assert api.get("/stats?year=2025&month=6").json() == {
         "races": 4,
         "jra_races": 4,
         "synthetic_races": 0,
         "results": 2,
-        "pending": 2,
         "runners": 5,
         "payouts": 1,
-        "distinct_horses": 3,
-        "registered_horses": 1,
-        "races_with_odds": 1,
-        "odds_snapshots": 3,
+        "horses": 1,
+        "odds_races": 1,
+        "odds": 3,
+        "earliest_race_date": "2025-06-01",
+        "latest_result_date": "2025-06-02",
+        "latest_entry_date": "2025-06-01",
+        "latest_odds_at": None,
     }
     days = api.get("/stats/daily?year=2025&month=06").json()
     assert [r["date"] for r in days] == ["2025-06-01", "2025-06-02"]
-    assert [r["odds_snapshots"] for r in days] == [3, 0]
+    assert [r["odds"] for r in days] == [3, 0]
     assert api.get("/stats/monthly?year=2023").json() == []
     assert api.get("/quality?year=2023").json()["horses"]["coverage_pct"] is None
     storage = api.get("/stats/storage").json()
@@ -181,7 +190,9 @@ def test_future_and_empty(tmp_path):
         assert client.get("/stats/storage").json()["bytes"] == 0
         rid = "2999010105010101"
         save(tmp_path, [{"race_id": rid, "runners": [{"horse_id": H}]}], pending=[rid])
-        assert client.get("/stats").json()["pending"] == 1
+        counts = client.get("/stats").json()
+        assert counts["jra_races"] == 1 and counts["results"] == 0
+        assert counts["latest_entry_date"] is None
         report = client.get("/quality").json()
         assert report["results"]["missing"] == 0
         assert report["horses"]["missing_ids"] == [H]
@@ -194,4 +205,58 @@ def test_schema_and_openapi(api):
     assert "race_name" in data["races"]["fields"]
     paths = api.get("/openapi.json").json()["paths"]
     assert "/races/{race_id}" in paths
+    assert "/stats/yearly" in paths
+    assert "/results/{year}" not in paths
+    assert api.get("/results/2025").status_code == 404
     assert all(set(methods) == {"get"} for methods in paths.values())
+
+
+def test_yearly_unique_profiles_and_odds_without_results(api, tmp_path):
+    save(tmp_path, [{"race_id": "2025010105010101", "runners": [{"horse_id": H}]}])
+    save_horses(tmp_path, [H, "9999999999"])
+    # B has only an entry. Multiple observations of A count as one race.
+    rows = [
+        {
+            "race_id": A,
+            "source_time": "0000",
+            "collected_at": datetime(2025, 5, 31, 20, tzinfo=JST),
+        },
+        {
+            "race_id": A,
+            "source_time": "1030",
+            "collected_at": datetime(2025, 6, 1, 11, tzinfo=JST),
+        },
+        {
+            "race_id": B,
+            "source_time": "0910",
+            "collected_at": datetime(2025, 6, 1, 9, 12, tzinfo=JST),
+        },
+    ]
+    write_table(history_path(tmp_path, A), pa.Table.from_pylist(rows, schema=HISTORY))
+    counts = api.get("/stats").json()
+    assert counts["horses"] == 2
+    year = api.get("/stats/yearly").json()[0]
+    assert year["horses"] == 1
+    months = api.get("/stats/monthly?year=2025").json()
+    assert [m["horses"] for m in months] == [1, 1]
+    day = api.get("/stats/daily?year=2025&month=6").json()[0]
+    for group in [counts, year, months[1], day]:
+        assert (group["odds"], group["odds_races"]) == (3, 2)
+        assert group["latest_odds_at"] == "2025-06-01T11:00:00+09:00"
+    assert months[0]["odds_races"] == 0
+    assert months[0]["latest_odds_at"] is None
+
+
+def test_odds_only_period(tmp_path):
+    with TestClient(create_app(tmp_path)) as api:
+        assert api.get("/stats/yearly").json() == []
+        save_odds(tmp_path, ["0000"])
+        year = api.get("/stats/yearly").json()[0]
+        assert year["year"] == 2025 and year["odds_races"] == year["odds"] == 1
+        assert year["races"] == year["results"] == 0
+        assert (
+            year["earliest_race_date"]
+            is year["latest_entry_date"]
+            is year["latest_result_date"]
+            is None
+        )

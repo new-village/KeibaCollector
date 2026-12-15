@@ -1,6 +1,6 @@
 # KeibaCollector
 
-KeibaCollector は、[KeibaScraper 4.0.5](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
+KeibaCollector は、[KeibaScraper 4.0.6](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
 
 ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから5つの Cloud Run Job を実行し、Cloud Storage に保存します。統計・収集状況・レースを確認する[参照用 API](#参照api) は、別の Cloud Run Service `keiba-collector-api` で動作します。
 
@@ -150,7 +150,7 @@ python -m keiba_collector odds "$RACE_ID"
 python -m keiba_collector api
 ```
 
-別の端末で `curl http://localhost:8080/results/2025` を実行すると、月ごとの件数と欠損IDが確認できます。ヘルスチェックは `GET /health`、API 仕様は `/docs` です。ローカルでは認証を行いません。
+別の端末で `curl "http://localhost:8080/stats/monthly?year=2025"` を実行すると、月ごとの件数と処理状況が確認できます。ヘルスチェックは `GET /health`、API 仕様は `/docs` です。ローカルでは認証を行いません。
 
 ### オッズを時系列で保存する
 
@@ -178,13 +178,13 @@ python -m keiba_collector api
 |---|---|
 | `/races?date=2026-11-01` | 日本時間の指定日に開催される保存済みレース。発走時刻順、時刻未定は最後 |
 | `/races/{race_id}` | 数字16桁のJRA ID または疑似IDで `race`、馬番順の `runners`、`has_result` を取得 |
-| `/stats` | 全期間または指定期間の件数 |
+| `/stats` | 全期間または指定期間の件数とデータの鮮度 |
+| `/stats/yearly` | 年別の配列（`year` は数値） |
 | `/stats/monthly?year=2026` | 年月別の配列。年を省略すると全期間 |
 | `/stats/daily?year=2026&month=11` | 開催日別の配列 |
 | `/stats/storage` | 全体とデータ別のファイル数、バイト数、最終更新日時 |
 | `/quality?year=2026&month=11&limit=100` | 取得率、欠損件数・ID、重複件数 |
 | `/schema` | 論理データごとの一意キーと Parquet の列型 |
-| `/results/{year}` | 既存の年別集計と月別メタデータ |
 | `/health` | 稼働確認 |
 | `/openapi.json`、`/docs` | OpenAPI 定義と対話形式の API ドキュメント |
 
@@ -211,8 +211,31 @@ if cards:
 
 `/stats`、`/stats/daily`、`/quality` は全期間、年指定、年月指定に対応します。月だけの指定はできません。時系列の配列にはデータまたは欠損記録がある期間だけが入ります。
 
-- `races` は保存行数で、数字16桁の `jra_races` と疑似IDの `synthetic_races` の合計です。`results` は結果取得済み、`pending` は結果取得前のJRAレース数です。`runners` は延べ出走頭数、`distinct_horses` は馬 ID の実数、`registered_horses` はそのうちプロフィールのある頭数です。`payouts` は払戻明細数です。
-- `races_with_odds` は結果取得済みで月別のオッズがあるレース数、`odds_snapshots` は日別履歴の保存行数です。
+全体・年別・月別・日別で次の9項目を返します。MCP の `statistics` は `period` に `total`（既定）、`yearly`、`monthly`、`daily` を指定できます。年別一覧は `yearly`、1年の合計は `total` と `year` を使います。
+
+| 項目 | 計算方法 |
+|---|---|
+| `races` | 月別ファイルの全レース数。以下の2項目の合計 |
+| `jra_races` | 数字16桁のJRAレース数 |
+| `synthetic_races` | 地方・海外などの疑似IDのレース数 |
+| `results` | 結果取得済みのJRAレース数 |
+| `runners` | 延べ出走記録数 |
+| `horses` | 全期間では馬プロフィールの実頭数。期間別では、その期間の出走記録に登場し、プロフィールもある馬の実頭数。年内に複数月出走しても年別では1頭 |
+| `payouts` | 払戻明細数 |
+| `odds` | 日別オッズ履歴の保存行数。1レースの1時点が1件 |
+| `odds_races` | 日別オッズ履歴にある `race_id` の種類数。確定分だけでも1レース。結果未取得のレースも含む |
+
+例えば2レースでそれぞれ3時点と1時点を保存した場合、`odds=4`、`odds_races=2` です。集計期間は開催日で決まります。買い目の明細は集計時に読み込みません。
+
+鮮度の4項目は対象データがなければ `null` です。
+
+- `earliest_race_date` は保存済みレースの最古の開催日で、疑似IDを含みます。
+- `latest_result_date` は結果取得済みJRAレースの最新開催日です。
+- `latest_entry_date` は保存中の出馬表の最新開催日です。取得元の列がないため、結果未取得で発走時刻があるJRAレースから判定します。結果に置き換わった出馬表や時刻不明の行は含みません。
+- `latest_odds_at` は日別履歴の実際の取得日時 `collected_at` の最大値（日本時間）です。
+
+年別集計は `/stats/yearly`、月次の処理状況は `/stats/monthly?year=2026`、欠損IDは `/quality?year=2026&month=11` で確認できます。月別の `closed` は過去月の処理が済んだかどうか、`before` は直近の月次処理の対象外となる最初の日付です。未処理の場合はそれぞれ `false` と `null` です。
+
 - 取得率 `coverage_pct` は 0〜100 で、分母がゼロなら `null` です。結果は昨日までの保存済みJRAレース、取得済みの結果と月別の欠損 ID の和集合が分母です。今日以降の未確定の出馬表は欠損に含めません。オッズは結果取得済みのレース、馬は出走データの異なる馬 ID が分母です。保存記録が一切ない開催は判定できません。
 - `limit` は各 `missing_ids` の最大表示件数（既定 100、0〜1000）です。欠損件数や取得率には影響しません。`duplicates` は同じキーの2件目以降の件数です。馬プロフィールの重複は常にマスタ全体を調べます。
 

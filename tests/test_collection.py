@@ -86,7 +86,7 @@ def test_years_and_api(tmp_path, client):
     with TestClient(create_app(tmp_path)) as api:
         assert api.get("/health").status_code == 200
         assert api.get("/results/2023").status_code == 404
-        assert api.get("/results/2024").json()["races"] == 24
+        assert api.get("/stats?year=2024").json()["races"] == 24
 
 
 def test_cutoff(tmp_path, client):
@@ -275,12 +275,14 @@ def test_synthetic_history_does_not_reopen_or_expand_a_month(
     assert info["closed"]
     assert info["pending_results"] == info["missing"] == info["missing_odds"] == []
     with TestClient(create_app(tmp_path)) as api:
-        report = api.get("/results/2025").json()
+        report = api.get("/stats/yearly").json()[0]
+        month = api.get("/stats/monthly?year=2025").json()[0]
+        assert month["closed"] and month["before"] == "2026-03-01"
         for counts in [
             report,
             info,
             api.get("/stats").json(),
-            api.get("/stats/monthly").json()[0],
+            month,
         ]:
             assert (
                 counts["races"],
@@ -289,7 +291,7 @@ def test_synthetic_history_does_not_reopen_or_expand_a_month(
             ) == (4, 2, 2)
         day = api.get("/stats/daily").json()[1]
         assert day["synthetic_races"] == 1 and day["jra_races"] == 0
-        assert day["pending"] == day["results"] == day["races_with_odds"] == 0
+        assert day["odds"] == day["results"] == day["odds_races"] == 0
         assert api.get("/stats").json()["runners"] == 6
         quality = api.get("/quality").json()
         for metric in ("results", "odds"):

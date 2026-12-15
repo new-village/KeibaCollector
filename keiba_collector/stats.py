@@ -19,17 +19,25 @@ class Counts(BaseModel):
     jra_races: int
     synthetic_races: int
     results: int
-    pending: int
     runners: int
-    distinct_horses: int
-    registered_horses: int
+    horses: int
     payouts: int
-    races_with_odds: int
-    odds_snapshots: int
+    odds: int
+    odds_races: int
+    earliest_race_date: date | None
+    latest_result_date: date | None
+    latest_entry_date: date | None
+    latest_odds_at: datetime | None
+
+
+class Yearly(Counts):
+    year: int
 
 
 class Monthly(Counts):
     month: str
+    closed: bool
+    before: date | None
 
 
 class Daily(Counts):
@@ -77,6 +85,11 @@ class Totals:
     no_horse_id: int = 0
     duplicate_runners: int = 0
     snapshots: int = 0
+    odds_ids: set[str] = field(default_factory=set)
+    latest_odds_at: datetime | None = None
+    latest_entry_date: date | None = None
+    closed: bool = False
+    before: date | None = None
     duplicate_odds: int = 0
     race_ids: set[str] = field(default_factory=set)
     results: set[str] = field(default_factory=set)
@@ -92,6 +105,16 @@ class Totals:
         self.no_horse_id += other.no_horse_id
         self.duplicate_runners += other.duplicate_runners
         self.snapshots += other.snapshots
+        self.odds_ids.update(other.odds_ids)
+        if other.latest_odds_at and (
+            not self.latest_odds_at or other.latest_odds_at > self.latest_odds_at
+        ):
+            self.latest_odds_at = other.latest_odds_at
+        if other.latest_entry_date and (
+            not self.latest_entry_date
+            or other.latest_entry_date > self.latest_entry_date
+        ):
+            self.latest_entry_date = other.latest_entry_date
         self.duplicate_odds += other.duplicate_odds
         self.race_ids.update(other.race_ids)
         self.results.update(other.results)
@@ -99,19 +122,25 @@ class Totals:
         self.missing_odds.update(other.missing_odds)
         self.horse_ids.update(other.horse_ids)
 
-    def counts(self, profiles):
+    def counts(self, profiles, *, all_profiles=False):
         return Counts(
             races=self.races,
             jra_races=self.races - self.synthetic_races,
             synthetic_races=self.synthetic_races,
             results=len(self.results),
-            pending=sum(not is_synthetic(r) for r in self.race_ids - self.results),
             runners=self.runners,
-            distinct_horses=len(self.horse_ids),
-            registered_horses=len(self.horse_ids & profiles),
+            horses=len(profiles) if all_profiles else len(self.horse_ids & profiles),
             payouts=self.payouts,
-            races_with_odds=len(self.results - self.missing_odds),
-            odds_snapshots=self.snapshots,
+            odds=self.snapshots,
+            odds_races=len(self.odds_ids),
+            earliest_race_date=date.fromisoformat(min(self.race_ids)[:8])
+            if self.race_ids
+            else None,
+            latest_result_date=date.fromisoformat(max(self.results)[:8])
+            if self.results
+            else None,
+            latest_entry_date=self.latest_entry_date,
+            latest_odds_at=self.latest_odds_at,
         )
 
 
@@ -129,7 +158,7 @@ def version(path):
 
 
 # Cache projections by file version. A new Parquet snapshot changes the cache key.
-@lru_cache(maxsize=48)
+@lru_cache(maxsize=192)
 def result_days(path, revision):
     days = defaultdict(Totals)
     with pq.ParquetFile(path) as file:
@@ -139,6 +168,7 @@ def result_days(path, revision):
         rows = file.read(
             columns=[
                 "race_id",
+                "race_time",
                 "runners.list.element.horse_id",
                 "runners.list.element.horse_number",
                 "payouts.list.element.payout_yen",
@@ -160,6 +190,9 @@ def result_days(path, revision):
             day.results.add(rid)
             if rid in missing_odds:
                 day.missing_odds.add(rid)
+        elif row["race_time"] is not None:
+            # Pending horse histories lack a scheduled post time. Only cards have one.
+            day.latest_entry_date = date.fromisoformat(rid[:8])
         day.payouts += len(row["payouts"] or [])
         for runner in row["runners"] or []:
             day.runners += 1
@@ -172,6 +205,10 @@ def result_days(path, revision):
             if key in seen:
                 day.duplicate_runners += 1
             seen.add(key)
+    before = date.fromisoformat(info["before"]) if info.get("before") else None
+    for day in days.values():
+        day.closed = info.get("closed", False)
+        day.before = before
     return days
 
 
@@ -179,13 +216,21 @@ def result_days(path, revision):
 def odds_days(path, revision):
     days = defaultdict(Totals)
     with pq.ParquetFile(path) as file:
-        rows = file.read(columns=["race_id", "source_time"], use_threads=False)
+        rows = file.read(
+            columns=["race_id", "source_time", "collected_at"], use_threads=False
+        )
     seen = set()
-    for rid, stamp in zip(
-        rows["race_id"].to_pylist(), rows["source_time"].to_pylist(), strict=True
+    for rid, stamp, collected in zip(
+        rows["race_id"].to_pylist(),
+        rows["source_time"].to_pylist(),
+        rows["collected_at"].to_pylist(),
+        strict=True,
     ):
         day = days[rid[:8]]
         day.snapshots += 1
+        day.odds_ids.add(rid)
+        if collected and (not day.latest_odds_at or collected > day.latest_odds_at):
+            day.latest_odds_at = collected.astimezone(JST)
         if (rid, stamp) in seen:
             day.duplicate_odds += 1
         seen.add((rid, stamp))
@@ -197,7 +242,10 @@ def horse_index(path, revision):
     with pq.ParquetFile(path) as file:
         ids = file.read(columns=["horse_id"])["horse_id"].to_pylist()
     profiles = set(ids)
-    return profiles, len(ids) - len(profiles)
+    duplicates = len(ids) - len(profiles)
+    profiles.discard(None)
+    profiles.discard("")
+    return profiles, duplicates
 
 
 def profiles(root):
@@ -212,7 +260,11 @@ def aggregate(root: Path, year=None, month=None, *, group_by=0):
     for path in files(root, year, month):
         read = result_days if path.name == "results.parquet" else odds_days
         for day, partial in read(path, version(path)).items():
-            groups[day[:group_by]].add(partial)
+            group = groups[day[:group_by]]
+            group.add(partial)
+            if group_by == 6 and path.name == "results.parquet":
+                group.closed = partial.closed
+                group.before = partial.before
     return dict(sorted(groups.items()))
 
 

@@ -144,3 +144,26 @@ def test_detail_id_rules(gateway, rid, valid):
         backend.assert_called_with(API, path, {})
     else:
         backend.assert_not_called()
+
+
+def test_yearly_rest_and_mcp(gateway):
+    client, backend = gateway
+    backend.return_value.content = b'[{"year":2025,"odds_races":3}]'
+    assert client.get("/results/2025", headers=AUTH).status_code == 404
+    backend.assert_not_called()
+    assert client.get("/stats/yearly", headers=AUTH).json()[0]["odds_races"] == 3
+    backend.assert_called_once_with(API, "/stats/yearly", {})
+    args = {"period": "yearly"}
+    body = {
+        **MCP,
+        "method": "tools/call",
+        "params": {"name": "statistics", "arguments": args},
+    }
+    response = client.post("/mcp", headers={**ACCEPT, **AUTH}, json=body)
+    assert not response.json()["result"]["isError"]
+    backend.assert_called_with(API, "/stats/yearly", {"year": None, "month": None})
+    args["month"] = 1
+    assert client.post("/mcp", headers={**ACCEPT, **AUTH}, json=body).json()["result"][
+        "isError"
+    ]
+    assert backend.call_count == 2

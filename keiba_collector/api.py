@@ -10,7 +10,7 @@ from fastapi import Path as PathParam
 from . import races, stats
 from .ids import READ_PATTERN
 from .odds import HISTORY
-from .storage import HORSE_SCHEMA, SCHEMA, partition, summary
+from .storage import HORSE_SCHEMA, SCHEMA
 
 Year = Annotated[int, Query(ge=1000, le=9999)]
 Month = Annotated[int, Query(ge=1, le=12)]
@@ -67,7 +67,19 @@ def create_app(root: Path) -> FastAPI:
         """全期間、年または年月の件数。実頭数は対象期間内で重複を除きます。"""
         validate_period(year, month)
         registered, _ = stats.profiles(root)
-        return stats.aggregate(root, year, month)[""].counts(registered)
+        return stats.aggregate(root, year, month)[""].counts(
+            registered, all_profiles=year is None
+        )
+
+    @app.get("/stats/yearly", tags=["stats"])
+    def yearly() -> list[stats.Yearly]:
+        """開催年ごとの件数とデータの鮮度を年順に返します。"""
+        registered, _ = stats.profiles(root)
+        groups = stats.aggregate(root, group_by=4)
+        return [
+            stats.Yearly(year=int(year), **group.counts(registered).model_dump())
+            for year, group in groups.items()
+        ]
 
     @app.get("/stats/monthly", tags=["stats"])
     def monthly(year: Year | None = None) -> list[stats.Monthly]:
@@ -76,7 +88,10 @@ def create_app(root: Path) -> FastAPI:
         groups = stats.aggregate(root, year, group_by=6)
         return [
             stats.Monthly(
-                month=f"{ym[:4]}-{ym[4:]}", **group.counts(registered).model_dump()
+                month=f"{ym[:4]}-{ym[4:]}",
+                closed=group.closed,
+                before=group.before,
+                **group.counts(registered).model_dump(),
             )
             for ym, group in groups.items()
         ]
@@ -136,23 +151,6 @@ def create_app(root: Path) -> FastAPI:
             },
             "odds": {"key": ["race_id", "source_time"], "fields": fields(HISTORY)},
             "horses": {"key": ["horse_id"], "fields": fields(HORSE_SCHEMA)},
-        }
-
-    @app.get("/results/{year}")
-    def results(year: int):
-        months = []
-        for month in range(1, 13):
-            path = partition(root, year, month)
-            if path.is_file():
-                months.append(summary(path))
-        if not months:
-            raise HTTPException(404, "Year not collected")
-        return {
-            "year": year,
-            "races": sum(m["races"] for m in months),
-            "jra_races": sum(m["jra_races"] for m in months),
-            "synthetic_races": sum(m["synthetic_races"] for m in months),
-            "months": months,
         }
 
     return app

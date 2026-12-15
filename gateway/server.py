@@ -22,6 +22,7 @@ RACE_ID = re.compile(r"[0-9]{8}(?:[0-9]{8}|X[A-Z2-7]{7})")
 REST_PATHS = (
     "/health",
     "/stats",
+    "/stats/yearly",
     "/stats/monthly",
     "/stats/daily",
     "/stats/storage",
@@ -29,7 +30,6 @@ REST_PATHS = (
     "/schema",
     "/races",
     "/races/{race_id}",
-    "/results/{year}",
     "/openapi.json",
 )
 
@@ -91,13 +91,8 @@ def create_gateway(base: str, backend: str, key: bytes):
 
     async def rest(request):
         path = request.url.path
-        if any(
-            not (
-                RACE_ID.fullmatch(value)
-                if key == "race_id"
-                else re.fullmatch(r"[0-9]{4}", value)
-            )
-            for key, value in request.path_params.items()
+        if "race_id" in request.path_params and not RACE_ID.fullmatch(
+            request.path_params["race_id"]
         ):
             return JSONResponse({"detail": "Invalid ID"}, status_code=422)
         params = {
@@ -153,11 +148,13 @@ def create_gateway(base: str, backend: str, key: bytes):
 
     @mcp.tool(annotations=READ_ONLY)
     def statistics(
-        period: Literal["total", "monthly", "daily"] = "total",
+        period: Literal["total", "yearly", "monthly", "daily"] = "total",
         year: int | None = None,
         month: int | None = None,
     ):
-        """全体・月別・日別の収集件数。races は jra_races と synthetic_races の合計。月指定には年が必要です。"""
+        """全体・年別・月別・日別の収集件数と鮮度。odds は保存時点数、odds_races は1時点以上あるレース数。年別は引数なし、月別は年で絞り込み可。"""
+        if period == "yearly" and (year is not None or month is not None):
+            raise ValueError("Use total with year to select a single year")
         if period == "monthly" and month is not None:
             raise ValueError("Use year only for monthly totals")
         return query(
