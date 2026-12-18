@@ -127,7 +127,7 @@ def collect_day(
 
 
 def _collect(writer, client, settings, now, sleep, stopping):
-    started = now()
+    started = now().astimezone(JST)
     day = started.date()
     start = datetime.combine(day, settings.start_time, JST)
     end = datetime.combine(day, settings.end_time, JST)
@@ -163,7 +163,9 @@ def _collect(writer, client, settings, now, sleep, stopping):
         pending.sort(key=Event.priority)
         if not pending or pending[0].due > now():
             if not discover:
-                sleep(max(0, (pending[0].due - now()).total_seconds()))
+                # Recheck wall time during long waits in case the clock was adjusted.
+                remaining = (pending[0].due - now()).total_seconds()
+                sleep(min(5.0, max(0.0, remaining)))
                 continue
             rid = discover.popleft()
             try:

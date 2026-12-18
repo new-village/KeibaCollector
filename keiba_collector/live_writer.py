@@ -6,6 +6,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime
 from functools import partial
 from itertools import groupby
 from pathlib import Path
@@ -20,7 +21,7 @@ from google.cloud.storage.retry import DEFAULT_RETRY
 
 from .ids import JRA
 from .jobs import save_races
-from .odds import HISTORY, history_path, save_history
+from .odds import HISTORY, JST, history_path, save_history
 from .storage import SCHEMA, partition
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ class Store:
     def put(self, name, data):
         if self.bucket is not None:
             blob = self.bucket.blob(PREFIX + name)
+            before = time.time()
             try:
                 blob.upload_from_string(
                     data,
@@ -69,6 +71,20 @@ class Store:
                 # A successful upload can lose its response before a retry.
                 if blob.download_as_bytes(timeout=5, retry=FAST_RETRY) != data:
                     raise
+            else:
+                # The server created this unique object during our request.
+                # Allow the whole round trip, plus 2 s for timing uncertainty.
+                after = time.time()
+                created = blob.time_created
+                if created is not None:
+                    stamp = created.timestamp()
+                    if stamp < before - 2 or stamp > after + 2:
+                        logger.warning(
+                            "Live clock skew: gcs=%s local_start=%s local_end=%s",
+                            created.astimezone(JST),
+                            datetime.fromtimestamp(before, JST),
+                            datetime.fromtimestamp(after, JST),
+                        )
             return
         path = self.root / PREFIX / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -261,7 +277,9 @@ def live_writer(root):
         queue = SimpleQueue()
         recovery = SimpleQueue()
         pending = store.pending()
-        logger.info("Live recovery pending=%d", len(pending))
+        logger.info(
+            "Live recovery pending=%d now_jst=%s", len(pending), datetime.now(JST)
+        )
         for _, slot in groupby(pending, key=lambda n: n.rsplit("-", 2)[0]):
             recovery.put(list(slot))
         recovery.put(None)

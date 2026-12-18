@@ -158,3 +158,18 @@ def test_generation_conflict_reloads_before_retry(tmp_path, monkeypatch):
     assert bucket.get_blob.call_args.args[0] == key
     blob.delete.assert_called_once()
     assert not path.exists()
+
+
+@pytest.mark.parametrize(("offset", "warn"), [(-3, True), (5, False), (13, True)])
+def test_journal_clock_check_allows_for_request_duration(
+    monkeypatch, caplog, offset, warn
+):
+    bucket = Mock()
+    start = 1800000000
+    bucket.blob.return_value.time_created = datetime.fromtimestamp(start + offset, JST)
+    monkeypatch.setattr(
+        lw, "time", SimpleNamespace(time=Mock(side_effect=[start, start + 10]))
+    )
+    lw.Store(Path("/data"), bucket).put("example.arrow", b"bytes")
+    assert ("Live clock skew" in caplog.text) == warn
+    bucket.blob.return_value.upload_from_string.assert_called_once()
