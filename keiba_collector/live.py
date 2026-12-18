@@ -1,6 +1,7 @@
 """Intraday JRA collection with one client and one Parquet writer."""
 
 import logging
+import signal
 import time
 import tomllib
 from collections import deque
@@ -8,11 +9,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from datetime import time as clock_time
 from pathlib import Path
+from threading import Event as StopEvent
 
 import keibascraper as ks
 
-from .jobs import save_races
-from .odds import JST, fetch_odds, save_history
+from .live_writer import live_writer
+from .odds import JST, fetch_odds
 
 logger = logging.getLogger(__name__)
 MINUTE = timedelta(minutes=1)
@@ -116,7 +118,15 @@ def now_jst():
     return datetime.now(JST)
 
 
-def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
+def collect_day(
+    root, client, settings, *, now=now_jst, sleep=time.sleep, stopping=None
+):
+    # Recovery must also run after hours and on days without races.
+    with live_writer(root) as writer:
+        _collect(writer, client, settings, now, sleep, stopping or StopEvent())
+
+
+def _collect(writer, client, settings, now, sleep, stopping):
     started = now()
     day = started.date()
     start = datetime.combine(day, settings.start_time, JST)
@@ -148,8 +158,8 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
     )
     pending = []
     errors = 0
-    saved = 0
-    while (discover or pending) and now() < end:
+    journaled = 0
+    while (discover or pending) and not stopping.is_set() and now() < end:
         pending.sort(key=Event.priority)
         if not pending or pending[0].due > now():
             if not discover:
@@ -169,16 +179,15 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
             pending.extend(plan(settings, rid, post, since, end))
             continue
 
-        # Publish each file once per slot. A check may also invalidate an
-        # odds event that has already been moved from pending into this slot.
+        # Journal each success immediately. Publish the slot together so a
+        # result and its final quote reach the monthly file in one update.
         due = pending[0].due
         slot = [event for event in pending if event.due == due]
         pending = [event for event in pending if event.due != due]
-        snapshots = []
-        records = []
-        post_odds = {}
         invalidated = set()
         for event in slot:
+            if stopping.is_set():
+                break
             rid = event.rid
             if rid in invalidated:
                 continue
@@ -187,7 +196,14 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
                 logger.warning("Expired %s %s at %s", event.kind, rid, due)
                 errors += 1
                 continue
-            logger.info("Live %s %s due=%s post=%s", event.kind, rid, due, event.post)
+            logger.info(
+                "Live %s %s due=%s post=%s delay_seconds=%.3f",
+                event.kind,
+                rid,
+                due,
+                event.post,
+                (now() - due).total_seconds(),
+            )
             try:
                 if event.kind == "result":
                     race, runners = client.load("result", rid)
@@ -197,7 +213,7 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
                         or any(r["race_id"] != rid for r in runners)
                     ):
                         raise ks.ParseError(f"Inconsistent result: {rid}")
-                    records.append(("result", race, runners))
+                    writer.race("result", race, runners)
                     continue
                 if event.kind in ("odds", "post_odds"):
                     row = fetch_odds(client, rid)
@@ -207,9 +223,7 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
                         logger.warning("Discarding late pre-race odds for %s", rid)
                         errors += 1
                         continue
-                    snapshots.append(row)
-                    if event.after_post:
-                        post_odds[rid] = row
+                    writer.stage(event.kind, row)
                     continue
                 race, runners = read_card(client, rid)
             except ks.DataNotFoundError as exc:
@@ -232,15 +246,15 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
                 pending = [e for e in pending if e.rid != rid]
                 pending.extend(plan(settings, rid, post, now(), end))
             if (event.kind == "entry" or changed) and now() < post <= end:
-                records.append(("entry", race, runners))
-        if snapshots:
-            save_history(root, snapshots)
-        if records:
-            save_races(root, {day.strftime("%Y%m"): records}, post_odds=post_odds)
-        saved += len(snapshots) + len(records)
+                writer.race("entry", race, runners)
+        journaled += writer.flush()
 
     logger.info(
-        "Live finished %s races=%d saved=%d errors=%d", day, len(ids), saved, errors
+        "Live acquisition finished %s races=%d journaled=%d errors=%d",
+        day,
+        len(ids),
+        journaled,
+        errors,
     )
     if errors:
         raise RuntimeError(
@@ -250,5 +264,12 @@ def collect_day(root, client, settings, *, now=now_jst, sleep=time.sleep):
 
 def run(root: Path, config: Path):
     settings = Settings.read(config)
-    with ks.Client(timeout=8, retries=1) as client:
-        collect_day(root, client, settings)
+    stopping = StopEvent()
+    previous = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    try:
+        with ks.Client(timeout=8, retries=1) as client:
+            collect_day(root, client, settings, sleep=stopping.wait, stopping=stopping)
+        if stopping.is_set():
+            raise SystemExit(143)
+    finally:
+        signal.signal(signal.SIGTERM, previous)

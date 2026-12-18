@@ -58,6 +58,11 @@ def main():
     live.add_argument(
         "--config", type=Path, default=Path(__file__).with_name("live.toml")
     )
+    live.add_argument(
+        "--recover-only",
+        action="store_true",
+        help="Replay pending live observations without contacting JRA",
+    )
     entry = commands.add_parser("entry", help="Update one race card")
     odds = commands.add_parser("odds", help="Save one odds snapshot")
     for cmd in (entry, odds):
@@ -107,7 +112,13 @@ def main():
     elif args.command == "live":
         from .live import run
 
-        run(args.data_dir, args.config)
+        if args.recover_only:
+            from .live_writer import live_writer
+
+            with live_writer(args.data_dir):
+                pass
+        else:
+            run(args.data_dir, args.config)
     elif args.command == "entry":
         jobs.entry(args.data_dir, args.race_id)
     elif args.command == "odds":

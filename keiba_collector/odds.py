@@ -76,7 +76,7 @@ def read_history(path):
     return {key: table.slice(i, 1) for i, key in enumerate(keys)}
 
 
-def save_history(root, observations):
+def save_history(root, observations, *, prefer_newer=False):
     """Replace matching minutes and preserve every other race and minute."""
     days = defaultdict(dict)
     for row in observations:
@@ -85,7 +85,12 @@ def save_history(root, observations):
         days[history_path(root, rid)][rid, stamp] = row
     for path, updates in days.items():
         rows = read_history(path)
-        rows.update(updates)
+        for key, row in updates.items():
+            if prefer_newer and key in rows:
+                previous = rows[key]["collected_at"][0].as_py()
+                if previous and previous >= row["collected_at"][0].as_py():
+                    continue
+            rows[key] = row
         write_table(path, pa.concat_tables([rows[key] for key in sorted(rows)]))
         logger.info("Saved %s snapshots=%d updated=%d", path, len(rows), len(updates))
 

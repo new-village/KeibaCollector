@@ -10,7 +10,7 @@ KeibaCollector は、[KeibaScraper 4.0.6](https://github.com/new-village/KeibaSc
 |---|---|---|---|
 | 過去データ取得 | `keiba-collector-history` | `YYYY`、`YYYY,MM` または `--previous-month`。いずれも `--quick-load` を追加可能 | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
 | 今後1週間の出馬表取得 | `keiba-collector-weekly` | なし | 公開済みの `entry` → 翌日分の `odds` → `horse` |
-| 開催当日の収集 | `keiba-collector-live` | なし | 全会場の発走時刻に合わせて `entry`・`odds`・`result` を取得 |
+| 開催当日の収集 | `keiba-collector-live` | 通常はなし。復旧のみ `--recover-only` | 全会場の発走時刻に合わせて `entry`・`odds`・`result` を取得 |
 | 出馬表更新 | `keiba-collector-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
 | オッズ取得 | `keiba-collector-odds` | `RACE_ID` | 指定した1レースの `odds` のみ。全8券種を1時点分 |
 
@@ -70,6 +70,18 @@ Cloud Run の `history` は引数を上書きしない場合に `--previous-mont
 - 全予定の完了で終了します。17:00以降は取得を開始しません。16:30発走なら16:50に結果とオッズを取得します。16:40以降の発走は発走後の処理を `history` に任せます。同時に同じ Parquet を更新する手動ジョブや `live` の二重起動は避けてください。
 
 時刻は日本時間です。[live.toml](keiba_collector/live.toml) で稼働時間と取得・再確認の間隔を変更できます。ローカルでは `python -m keiba_collector live --config PATH` で別の設定ファイルも指定できます。
+
+#### 保存と異常終了からの復旧
+
+`live` は取得した出馬表・オッズ・結果を1件ずつ Cloud Storage の `_live/pending/v1/` に一時記録します。取得側が待つのは一時記録の完了までです。保存専用のスレッドが同じ予定時刻の記録をまとめ、これまでどおり日別の `odds.parquet` と月別の `results.parquet` に反映します。取得終了後も保存完了まで待ちます。
+
+- 対象ファイルがすべて更新できた分だけ一時記録を削除します。強制終了で残った分は、非開催日や時間外を含めて次の起動時に自動で再処理します。既存のユニークキーを使い、復旧時は取得済みの結果や、より新しく取得した同一時刻のオッズを保護します。
+- 一時記録が完了する前に停止したデータや、停止中の未取得分は復旧できません。復旧処理は過去の時刻のオッズを再取得しません。
+- 手動で復旧する場合は、同じファイルを更新するジョブが停止していることを確認し、次のコマンドを実行します。JRA へのアクセスはありません。
+
+```bash
+gcloud run jobs execute keiba-collector-live --region=asia-northeast1 --args=--recover-only --wait
+```
 
 ## APIと保存先のマージマトリックス
 

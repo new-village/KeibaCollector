@@ -380,3 +380,45 @@ def test_result_parse_error_still_saves_post_odds(tmp_path):
         day.run(tmp_path)
     assert (RID, "1540") in read_history(history_path(tmp_path, RID))
     assert summary(partition(tmp_path, 2026, 12))["pending_results"] == [RID]
+
+
+def test_blocked_writer_does_not_delay_next_fetch(tmp_path, monkeypatch):
+    from threading import Event
+
+    from keiba_collector import live_writer as lw
+
+    day = Day({RID: time(10)})
+    entered, release = Event(), Event()
+    load, save = day.load, lw.save_history
+
+    def slow_save(*args, **kwargs):
+        entered.set()
+        assert release.wait(5), "collection blocked by writer"
+        save(*args, **kwargs)
+
+    def fetch(kind, rid):
+        if kind == "entry" and day.current == at("09:10"):
+            assert entered.wait(5)
+            assert not history_path(tmp_path, rid).exists()
+            release.set()
+        return load(kind, rid)
+
+    monkeypatch.setattr(lw, "save_history", slow_save)
+    day.load = fetch
+    day.run(tmp_path)
+    assert len(read_history(history_path(tmp_path, RID))) == 8
+    assert not lw.Store(tmp_path).pending()
+
+
+def test_pending_replayed_outside_window(tmp_path):
+    from keiba_collector import live_writer as lw
+
+    store = lw.Store(tmp_path)
+    lw.Writer(store, None).race(
+        "entry", {"race_id": RID}, [{"horse_id": "2022100001", "race_id": RID}]
+    )
+    day = Day({}, start="17:01")
+    day.run(tmp_path)
+    day.race_list.assert_not_called()
+    assert summary(partition(tmp_path, 2026, 12))["pending_results"] == [RID]
+    assert not store.pending()
