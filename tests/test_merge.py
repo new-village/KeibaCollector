@@ -7,7 +7,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from keiba_collector.jobs import HistoryFailures, collect_month, store_entities, today
+from keiba_collector.jobs import (
+    CollectionFailures,
+    collect_month,
+    store_entities,
+    today,
+)
 from keiba_collector.merge import merge_runners
 from keiba_collector.storage import SCHEMA, partition, read_rows, summary
 
@@ -91,7 +96,7 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
         (race("result"), [runner(rank=1), runner(OTHER, rank=2)]),
         odds,
     ]
-    collect_month(client, tmp_path, 2025, 6, today(), HistoryFailures())
+    collect_month(client, tmp_path, 2025, 6, today(), CollectionFailures())
     row = load(path)
     assert row["weather"] is None and row["race_name"] == "result"
     assert row["runners"][0]["pre_rating"] is None
@@ -199,7 +204,7 @@ def test_overwrite_completed_result_and_restore_with_collect(tmp_path, client, s
     odds["win"] = [{"race_id": RID, "numbers": (1,), "odds": 2.4}]
     client.race_list.return_value = [RID]
     client.load.side_effect = [result, odds]
-    collect_month(client, tmp_path, 2025, 6, today(), HistoryFailures())
+    collect_month(client, tmp_path, 2025, 6, today(), CollectionFailures())
     original = load(path)
     assert summary(path)["closed"]
     client.load.side_effect = None
@@ -229,7 +234,7 @@ def test_overwrite_completed_result_and_restore_with_collect(tmp_path, client, s
     assert summary(path)["pending_results"] == [RID]
     client.load.reset_mock()
     client.load.return_value = result
-    collect_month(client, tmp_path, 2025, 6, today(), HistoryFailures())
+    collect_month(client, tmp_path, 2025, 6, today(), CollectionFailures())
     client.load.assert_called_once_with("result", RID)
     assert load(path) == original
     assert summary(path)["pending_results"] == []

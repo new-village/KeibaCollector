@@ -77,7 +77,7 @@ def main():
             "--data-dir", type=Path, default=os.getenv("DATA_DIR", "./data")
         )
     args = parser.parse_args()
-    if args.command == "history" and os.getenv("CLOUD_RUN_JOB"):
+    if args.command in ("history", "weekly") and os.getenv("CLOUD_RUN_JOB"):
         handler = logging.StreamHandler()
         handler.setFormatter(CloudFormatter())
         logging.basicConfig(level=logging.INFO, handlers=[handler])

@@ -9,7 +9,7 @@ fastapi==0.168.0
 google-cloud-storage==3.18.2
 h11==0.16.0
 idna==3.22
-keibascraper==4.0.6
+keibascraper==4.0.7
 opentelemetry-api==1.46.1
 packaging==26.4
 pyarrow==26.0.1

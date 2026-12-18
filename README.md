@@ -1,6 +1,6 @@
 # KeibaCollector
 
-KeibaCollector は、[KeibaScraper 4.0.6](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
+KeibaCollector は、[KeibaScraper 4.0.7](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
 
 ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから5つの Cloud Run Job を実行し、Cloud Storage に保存します。統計・収集状況・レースを確認する[参照用 API](#参照api) は、別の Cloud Run Service `keiba-collector-api` で動作します。
 
@@ -134,14 +134,15 @@ gcloud run jobs execute keiba-collector-odds --region=asia-northeast1 --args="$R
 - `history` は保存済みの結果と月別オッズを再利用します。処理済みの月も馬IDを読み出すため、馬の取得中に停止した場合は同じ引数でやり直せます。通常は馬プロフィールも再取得します。`--quick-load` では未登録の馬だけを取得します。
 - 月別ファイルの `pending_results` は出馬表や過去走だけがあるJRAレース、`missing` は結果の取得に失敗したレース、`missing_odds` は結果取得済みで月別オッズがないレースです。次回の対象期間に含まれる場合に再試行します。`closed` は過去月の処理を終えたことを示し、欠損の有無は別に確認します。
 - `history` は KeibaScraper の取得エラー（未掲載・通信・解析など）があっても、成功したデータを保存し、残りの処理を続けます。`race_list` が失敗した月はスキップし、`result` が失敗した場合はそのレースのオッズも次回に回します。`odds` が失敗しても結果は保存し、`horse` が失敗しても次の馬を取得します。
-- 終了時に失敗があれば、合計件数と失敗一覧を `ERROR` で出力します。1件ごとに API 名、対象の年月・レースID・馬IDのいずれか、例外名、理由を記録します。取得エラーだけの場合は正常終了するため、収集漏れはログで確認してください。
+- `weekly` も KeibaScraper の取得エラーを記録して後続の処理を続けます。`race_list` は失敗した日だけを飛ばします。`entry` や前日 `odds` の失敗は他のレースに影響しません。翌日のレースIDが分かれば、出馬表に失敗しても前日オッズを取得します。`horse` は失敗した馬だけを飛ばし、成功した馬の情報を保存します。
+- `history` と `weekly` は、終了時に失敗があれば、合計件数と失敗一覧を `ERROR` で出力します。1件ごとに API 名、対象の年月・日付・レースID・馬IDのいずれか、例外名、理由を記録します。取得エラーだけの場合は正常終了するため、収集漏れはログで確認してください。
 - 保存はファイル単位です。書き込みの失敗、ID の不一致、過去月のレース一覧が空の場合などは異常終了します。JRA の利用条件を確認し、KeibaScraper の既定のアクセス間隔を守ってください。
 
-Cloud Logging で `history` の失敗一覧を確認するには、対象の実行時間を指定し、次の条件で検索します。馬のみに絞る場合は `jsonPayload.api="horse"` を追加します。
+Cloud Logging で `weekly` の失敗一覧を確認するには、対象の実行時間を指定し、次の条件で検索します。`history` の場合はジョブ名を `keiba-collector-history` に変更します。馬のみに絞る場合は `jsonPayload.api="horse"` を追加します。
 
 ```text
 resource.type="cloud_run_job"
-resource.labels.job_name="keiba-collector-history"
+resource.labels.job_name="keiba-collector-weekly"
 severity=ERROR
 ```
 

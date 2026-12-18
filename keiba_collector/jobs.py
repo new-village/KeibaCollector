@@ -17,7 +17,7 @@ from .storage import MARKETS, partition, publish, read_rows, replace_horses, sum
 logger = logging.getLogger(__name__)
 
 
-class HistoryFailures:
+class CollectionFailures:
     """Keep strings only, so exceptions don't retain entire batches via tracebacks."""
 
     def __init__(self):
@@ -26,13 +26,14 @@ class HistoryFailures:
     def record(self, api, target, exc):
         self.items.append((api, target, type(exc).__name__, str(exc)))
 
-    def report(self):
+    def report(self, job):
         if not self.items:
             return
-        logger.error("history failures=%d", len(self.items))
+        logger.error("%s failures=%d", job, len(self.items))
         for api, target, kind, reason in self.items:
             logger.error(
-                "history api=%s target=%s %s: %s",
+                "%s api=%s target=%s %s: %s",
+                job,
                 api,
                 target,
                 kind,
@@ -80,7 +81,7 @@ def store_entities(
     *,
     skip_unpublished=False,
     protect_results=False,
-    failures: HistoryFailures | None = None,
+    failures: CollectionFailures | None = None,
 ):
     """Fetch keyed race cards or horse starts and group updates by month."""
     months = defaultdict(list)
@@ -215,7 +216,7 @@ def collect_month(
     year: int,
     month: int,
     cutoff: date,
-    failures: HistoryFailures,
+    failures: CollectionFailures,
 ):
     path = partition(root, year, month)
     final_month = (year, month) < (cutoff.year, cutoff.month)
@@ -319,7 +320,7 @@ def history(
         if month is not None
         else range(1, 1 + (cutoff.month if year == cutoff.year else 12))
     )
-    failures = HistoryFailures()
+    failures = CollectionFailures()
     try:
         with ks.Client() as client:
             horse_ids = set()
@@ -344,22 +345,19 @@ def history(
                 )
             fetch_horses(root, client, horse_ids, failures=failures)
     finally:
-        failures.report()
+        failures.report("history")
 
 
-def collect_advance_odds(root, client, ids):
+def collect_advance_odds(root, client, ids, failures: CollectionFailures):
     """Publish tomorrow's available prices before the longer horse phase."""
     snapshots = []
-    failures = []
+    failed = 0
     for rid in ids:
         try:
             row = fetch_odds(client, rid)
-        except ks.DataNotFoundError:
-            logger.warning("Advance odds not published: %s", rid)
-            continue
-        except ks.KeibaScraperError:
-            logger.exception("Failed to fetch advance odds: %s", rid)
-            failures.append(rid)
+        except ks.KeibaScraperError as exc:
+            failures.record("odds", rid, exc)
+            failed += 1
             continue
         if row is None:
             continue
@@ -372,36 +370,44 @@ def collect_advance_odds(root, client, ids):
         "Advance odds: scheduled=%d saved=%d failed=%d",
         len(ids),
         len(snapshots),
-        len(failures),
+        failed,
     )
-    return failures
 
 
 def weekly(root: Path):
     start = today()
-    with ks.Client() as client:
-        ids = set()
-        tomorrow = set()
-        for offset in range(8):
-            day = start + timedelta(days=offset)
-            for rid in client.race_list(day.year, day.month, day.day):
-                if not JRA.fullmatch(rid) or not rid.startswith(day.strftime("%Y%m%d")):
-                    raise ValueError(f"Invalid race list for {day}")
-                ids.add(rid)
-                if offset == 1:
-                    tomorrow.add(rid)
-        horse_ids = store_entities(
-            root,
-            client,
-            "entry",
-            sorted(ids),
-            skip_unpublished=True,
-            protect_results=True,
-        )
-        failures = collect_advance_odds(root, client, sorted(tomorrow))
-        fetch_horses(root, client, horse_ids)
-        if failures:
-            raise RuntimeError(f"Failed to collect advance odds: {failures}")
+    failures = CollectionFailures()
+    try:
+        with ks.Client() as client:
+            ids = set()
+            tomorrow = set()
+            for offset in range(8):
+                day = start + timedelta(days=offset)
+                try:
+                    races = client.race_list(day.year, day.month, day.day)
+                except ks.KeibaScraperError as exc:
+                    failures.record("race_list", day.isoformat(), exc)
+                    continue
+                for rid in races:
+                    if not JRA.fullmatch(rid) or not rid.startswith(
+                        day.strftime("%Y%m%d")
+                    ):
+                        raise ValueError(f"Invalid race list for {day}")
+                    ids.add(rid)
+                    if offset == 1:
+                        tomorrow.add(rid)
+            horse_ids = store_entities(
+                root,
+                client,
+                "entry",
+                sorted(ids),
+                failures=failures,
+                protect_results=True,
+            )
+            collect_advance_odds(root, client, sorted(tomorrow), failures)
+            fetch_horses(root, client, horse_ids, failures=failures)
+    finally:
+        failures.report("weekly")
 
 
 def entry(root: Path, race_id: str):

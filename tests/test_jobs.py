@@ -1,3 +1,5 @@
+import json
+import logging
 from datetime import date, time, timedelta
 from unittest.mock import MagicMock, call
 
@@ -6,7 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from keiba_collector import jobs
-from keiba_collector.__main__ import main
+from keiba_collector.__main__ import CloudFormatter, main
 from keiba_collector.odds import history_path, read_history
 from keiba_collector.storage import MARKETS, partition, read_rows, summary
 
@@ -211,7 +213,7 @@ def test_weekly_unpublished_odds_do_not_block_other_races_or_horse(tmp_path, cli
     assert client.load.call_args_list[-1] == call("horse", HID)
 
 
-def test_weekly_partial_odds_failure_is_reported_after_horses(tmp_path, client):
+def test_weekly_partial_odds_failure_is_reported_after_horses(tmp_path, client, caplog):
     a, b = "2025122906050801", "2025122906050802"
     client.race_list.side_effect = [[], [a, b]] + [[]] * 6
     client.load.side_effect = [
@@ -221,8 +223,12 @@ def test_weekly_partial_odds_failure_is_reported_after_horses(tmp_path, client):
         prices(b),
         ({"horse_id": HID}, []),
     ]
-    with pytest.raises(RuntimeError, match=a):
-        jobs.weekly(tmp_path)
+    caplog.set_level(logging.ERROR)
+    jobs.weekly(tmp_path)
+    assert caplog.messages == [
+        "weekly failures=1",
+        f"weekly api=odds target={a} FetchError: offline",
+    ]
     assert list(read_history(history_path(tmp_path, b))) == [(b, "0000")]
     assert client.load.call_args_list[-1] == call("horse", HID)
 
@@ -242,3 +248,59 @@ def test_weekly_preserves_completed_race_and_updates_remaining_entries(
     path = partition(tmp_path, 2025, 12)
     assert read_rows(path)[finished]["runners"][0].as_py()[0]["rank"] == 1
     assert summary(path)["pending_results"] == [upcoming]
+
+
+def test_weekly_all_stages_continue_and_report_at_end(tmp_path, client, caplog):
+    caplog.set_level(logging.ERROR)
+    a, b = "2025122906050801", "2025122906050802"
+    client.race_list.side_effect = [ks.FetchError("offline"), [a, b]] + [[]] * 6
+    horses = ["2024100055", "2024100056", "2024100057"]
+
+    def fetch(api, target):
+        assert not caplog.records
+        if api == "entry":
+            if target == a:
+                raise ks.ParseError("broken card")
+            return {"race_id": b}, [{"race_id": b, "horse_id": h} for h in horses]
+        if api == "odds":
+            if target == b:
+                raise ks.DataNotFoundError("odds", b, "unavailable")
+            return prices(target)
+        assert api == "horse"
+        if target == horses[1]:
+            raise ks.ParseError("invalid history")
+        return {"horse_id": target}, []
+
+    client.load.side_effect = fetch
+    jobs.weekly(tmp_path)
+    assert client.race_list.call_count == 8
+    assert client.load.call_args_list[-1] == call("horse", horses[2])
+    assert set(read_rows(partition(tmp_path, 2025, 12))) == {b}
+    assert list(read_history(history_path(tmp_path, a))) == [(a, "0000")]
+    profiles = pq.read_table(tmp_path / "horses/data.parquet")
+    assert profiles["horse_id"].to_pylist() == [horses[0], horses[2]]
+    assert caplog.messages[0] == "weekly failures=4"
+    logs = [json.loads(CloudFormatter().format(r)) for r in caplog.records]
+    assert all(log["severity"] == "ERROR" for log in logs)
+    assert [(log["api"], log["target"], log["error_type"]) for log in logs[1:]] == [
+        ("race_list", "2025-12-28", "FetchError"),
+        ("entry", a, "ParseError"),
+        ("odds", b, "DataNotFoundError"),
+        ("horse", horses[1], "ParseError"),
+    ]
+    assert "invalid history" in logs[-1]["message"]
+
+
+def test_weekly_reports_earlier_failures_even_if_write_fails(
+    tmp_path, client, monkeypatch, caplog
+):
+    a, b = "2025122906050801", "2025122906050802"
+    client.race_list.side_effect = [[], [a, b]] + [[]] * 6
+    client.load.side_effect = [ks.FetchError("offline"), card(b)]
+    monkeypatch.setattr(jobs, "publish", MagicMock(side_effect=OSError("write failed")))
+    with pytest.raises(OSError, match="write failed"):
+        jobs.weekly(tmp_path)
+    assert caplog.messages == [
+        "weekly failures=1",
+        f"weekly api=entry target={a} FetchError: offline",
+    ]

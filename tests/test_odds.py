@@ -6,7 +6,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from keiba_collector.__main__ import main
-from keiba_collector.jobs import HistoryFailures, collect_month, odds, today
+from keiba_collector.jobs import CollectionFailures, collect_month, odds, today
 from keiba_collector.odds import history_path, read_history
 from keiba_collector.storage import MARKETS, partition, read_rows
 
@@ -84,7 +84,7 @@ def test_collect_final_after_live_preserves_quotes_and_month(tmp_path, client):
         ({"race_id": RID}, [{"race_id": RID, "horse_id": "2022100001"}]),
         final,
     ]
-    collect_month(client, tmp_path, 2025, 6, today(), HistoryFailures())
+    collect_month(client, tmp_path, 2025, 6, today(), CollectionFailures())
     rows = read_history(history_path(tmp_path, RID))
     assert list(rows) == [(RID, "0935"), (RID, "0940")]
     assert rows[RID, "0940"]["win"][0].as_py()[0]["source_time"] == time(9, 40)
