@@ -30,6 +30,13 @@ export PROJECT_ID="$(gcloud config get-value project)"
 
 [一覧](../README.md#ジョブ一覧) の5つの Job と認証必須の Service `keiba-collector-api` を更新します。Job だけの更新は `JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"` で行えます。バケット `gs://$PROJECT_ID-keiba-collector` を [Cloud Storage FUSE](https://cloud.google.com/run/docs/configuring/jobs/cloud-storage-volume-mounts) で /data にマウントします。Job は書き込み可能、Service は読み取り専用です。
 
+### 参照APIの集計
+
+`deploy.sh` は参照APIのみに `STATS_BUCKET=$PROJECT_ID-keiba-collector` を設定します。集計と容量確認は既存の読み取り権限で Cloud Storage の一覧を取得します。レース検索は従来の読み取り専用マウントを使うため、両方に同じバケットを指定してください。ローカルでは変数を未設定にするとデータディレクトリを使います。
+
+- 各インスタンスは初回に対象ファイルから必要な列を最大10並列で読みます。次回以降も毎回一覧を確認し、変更された世代のファイルだけを読み直します。削除されたファイルは集計から外れます。
+- 同じインスタンスでの同時要求は読み込みを共有します。`/stats/storage` は一覧のサイズと更新時刻だけを使います。集計時の対象数、再読込数、読込時間は Cloud Logging の `Stats files=`、`refreshed=`、`seconds=` で確認できます。
+
 ## 定期実行の設定
 
 初回のデプロイ後、または時刻の変更時に以下を実行します。既存プロジェクトでは Cloud Scheduler API を有効にしておきます。

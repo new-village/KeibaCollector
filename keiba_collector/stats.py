@@ -3,8 +3,6 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from functools import lru_cache
-from pathlib import Path
 
 import pyarrow.parquet as pq
 from pydantic import BaseModel
@@ -144,22 +142,7 @@ class Totals:
         )
 
 
-def files(root, year=None, month=None):
-    y = str(year) if year else "????"
-    m = f"{month:02}" if month else "??"
-    ym = f"year={y}/month={m}"
-    yield from (root / "results").glob(f"{ym}/results.parquet")
-    yield from (root / "odds").glob(f"{ym}/day=??/odds.parquet")
-
-
-def version(path):
-    info = path.stat()
-    return info.st_mtime_ns, info.st_size, info.st_ino
-
-
-# Cache projections by file version. A new Parquet snapshot changes the cache key.
-@lru_cache(maxsize=192)
-def result_days(path, revision):
+def result_days(path):
     days = defaultdict(Totals)
     with pq.ParquetFile(path) as file:
         info = collection_metadata(file)
@@ -212,8 +195,7 @@ def result_days(path, revision):
     return days
 
 
-@lru_cache(maxsize=512)
-def odds_days(path, revision):
+def odds_days(path):
     days = defaultdict(Totals)
     with pq.ParquetFile(path) as file:
         rows = file.read(
@@ -237,8 +219,7 @@ def odds_days(path, revision):
     return days
 
 
-@lru_cache(maxsize=2)
-def horse_index(path, revision):
+def horse_index(path):
     with pq.ParquetFile(path) as file:
         ids = file.read(columns=["horse_id"])["horse_id"].to_pylist()
     profiles = set(ids)
@@ -248,24 +229,23 @@ def horse_index(path, revision):
     return profiles, duplicates
 
 
-def profiles(root):
-    path = root / "horses/data.parquet"
-    return horse_index(path, version(path)) if path.is_file() else (set(), 0)
-
-
-def aggregate(root: Path, year=None, month=None, *, group_by=0):
+def aggregate(inventory, year=None, month=None, *, group_by=0):
+    readers = {"results": result_days, "odds": odds_days, "horses": horse_index}
+    profiles, duplicate_horses = set(), 0
     groups = defaultdict(Totals)
     if not group_by:
         groups[""] = Totals()
-    for path in files(root, year, month):
-        read = result_days if path.name == "results.parquet" else odds_days
-        for day, partial in read(path, version(path)).items():
+    for dataset, projection in inventory.projections(readers, year, month):
+        if dataset == "horses":
+            profiles, duplicate_horses = projection
+            continue
+        for day, partial in projection.items():
             group = groups[day[:group_by]]
             group.add(partial)
-            if group_by == 6 and path.name == "results.parquet":
+            if group_by == 6 and dataset == "results":
                 group.closed = partial.closed
                 group.before = partial.before
-    return dict(sorted(groups.items()))
+    return dict(sorted(groups.items())), profiles, duplicate_horses
 
 
 def coverage(expected, missing, limit):
@@ -279,9 +259,9 @@ def coverage(expected, missing, limit):
     )
 
 
-def quality(root, year, month, limit):
-    totals = aggregate(root, year, month)[""]
-    registered, duplicate_horses = profiles(root)
+def quality(inventory, year, month, limit):
+    groups, registered, duplicate_horses = aggregate(inventory, year, month)
+    totals = groups[""]
     # Do not flag today's cards or future races as failed results.
     today = datetime.now(JST).strftime("%Y%m%d")
     past = {rid for rid in totals.race_ids if rid[:8] < today and not is_synthetic(rid)}
@@ -300,18 +280,12 @@ def quality(root, year, month, limit):
     )
 
 
-def storage(root):
+def storage(inventory):
     report = Storage(datasets={name: Size() for name in ("results", "odds", "horses")})
-    paths = list(files(root))
-    horses = root / "horses/data.parquet"
-    if horses.is_file():
-        paths.append(horses)
-    for path in paths:
-        info = path.stat()
-        updated = datetime.fromtimestamp(info.st_mtime, JST)
-        for group in (report, report.datasets[path.relative_to(root).parts[0]]):
+    for item in inventory.files():
+        for group in (report, report.datasets[item.dataset]):
             group.files += 1
-            group.bytes += info.st_size
-            if group.updated_at is None or group.updated_at < updated:
-                group.updated_at = updated
+            group.bytes += item.size
+            if group.updated_at is None or group.updated_at < item.updated:
+                group.updated_at = item.updated
     return report

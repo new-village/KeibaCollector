@@ -9,6 +9,7 @@ from fastapi import Path as PathParam
 
 from . import races, stats
 from .ids import READ_PATTERN
+from .inventory import Inventory
 from .odds import HISTORY
 from .storage import HORSE_SCHEMA, SCHEMA
 
@@ -25,7 +26,8 @@ def fields(schema):
     return {field.name: str(field.type) for field in schema}
 
 
-def create_app(root: Path) -> FastAPI:
+def create_app(root: Path, *, bucket=None) -> FastAPI:
+    inventory = Inventory(root, bucket)
     app = FastAPI(
         title="KeibaCollector",
         description="保存済みの競馬データを参照します。日付と発走時刻は日本時間です。",
@@ -66,16 +68,13 @@ def create_app(root: Path) -> FastAPI:
     def totals(year: Year | None = None, month: Month | None = None) -> stats.Counts:
         """全期間、年または年月の件数。実頭数は対象期間内で重複を除きます。"""
         validate_period(year, month)
-        registered, _ = stats.profiles(root)
-        return stats.aggregate(root, year, month)[""].counts(
-            registered, all_profiles=year is None
-        )
+        groups, registered, _ = stats.aggregate(inventory, year, month)
+        return groups[""].counts(registered, all_profiles=year is None)
 
     @app.get("/stats/yearly", tags=["stats"])
     def yearly() -> list[stats.Yearly]:
         """開催年ごとの件数とデータの鮮度を年順に返します。"""
-        registered, _ = stats.profiles(root)
-        groups = stats.aggregate(root, group_by=4)
+        groups, registered, _ = stats.aggregate(inventory, group_by=4)
         return [
             stats.Yearly(year=int(year), **group.counts(registered).model_dump())
             for year, group in groups.items()
@@ -84,8 +83,7 @@ def create_app(root: Path) -> FastAPI:
     @app.get("/stats/monthly", tags=["stats"])
     def monthly(year: Year | None = None) -> list[stats.Monthly]:
         """保存されたデータを年月順に集計します。"""
-        registered, _ = stats.profiles(root)
-        groups = stats.aggregate(root, year, group_by=6)
+        groups, registered, _ = stats.aggregate(inventory, year, group_by=6)
         return [
             stats.Monthly(
                 month=f"{ym[:4]}-{ym[4:]}",
@@ -102,8 +100,7 @@ def create_app(root: Path) -> FastAPI:
     ) -> list[stats.Daily]:
         """保存されたデータを開催日順に集計します。"""
         validate_period(year, month)
-        registered, _ = stats.profiles(root)
-        groups = stats.aggregate(root, year, month, group_by=8)
+        groups, registered, _ = stats.aggregate(inventory, year, month, group_by=8)
         return [
             stats.Daily(
                 date=date.fromisoformat(day), **group.counts(registered).model_dump()
@@ -114,7 +111,7 @@ def create_app(root: Path) -> FastAPI:
     @app.get("/stats/storage", tags=["stats"])
     def storage() -> stats.Storage:
         """データ別のファイル数、バイト数と最終更新時刻を返します。"""
-        return stats.storage(root)
+        return stats.storage(inventory)
 
     @app.get("/quality", tags=["stats"])
     def quality(
@@ -124,7 +121,7 @@ def create_app(root: Path) -> FastAPI:
     ) -> stats.Quality:
         """取得率と重複件数。limit は各 missing_ids の最大件数です。"""
         validate_period(year, month)
-        return stats.quality(root, year, month, limit)
+        return stats.quality(inventory, year, month, limit)
 
     @app.get("/schema")
     def schema():

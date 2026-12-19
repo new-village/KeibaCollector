@@ -88,8 +88,13 @@ def main():
 
         from .api import create_app
 
+        bucket = None
+        if name := os.getenv("STATS_BUCKET"):
+            from google.cloud import storage
+
+            bucket = storage.Client().bucket(name)
         uvicorn.run(
-            create_app(args.data_dir),
+            create_app(args.data_dir, bucket=bucket),
             host="0.0.0.0",
             port=int(os.getenv("PORT", "8080")),
         )

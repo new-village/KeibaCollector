@@ -30,5 +30,5 @@ if [[ "${JOBS_ONLY:-0}" == 1 || "${LIVE_ONLY:-0}" == 1 ]]; then
 fi
 gcloud run deploy "$name-api" "${common[@]}" \
   --service-account="$name-api@$PROJECT_ID.iam.gserviceaccount.com" \
-  --set-env-vars=DATA_DIR=/data --add-volume="$volume,readonly=true" --args=api --execution-environment=gen2 \
+  --set-env-vars="DATA_DIR=/data,STATS_BUCKET=$PROJECT_ID-$name" --add-volume="$volume,readonly=true" --args=api --execution-environment=gen2 \
   --no-allow-unauthenticated --invoker-iam-check --min=0 --max=2 --memory=512Mi
