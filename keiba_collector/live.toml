@@ -3,6 +3,8 @@ start_time = "08:30"
 end_time = "17:00"
 entry_minutes_before = [50]
 odds_minutes_before = [60, 30, 10, 5, 4, 3, 2, 1]
+# Within each configured minute from five to one minute before post (JST).
+odds_seconds_last_5_minutes = [10, 40]
 # The 50-minute check reuses the entry update above.
 check_minutes_before = [50, 30, 10]
 # Collect result and odds together after the latest known post time.

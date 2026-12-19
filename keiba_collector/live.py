@@ -5,9 +5,10 @@ import signal
 import time
 import tomllib
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import time as clock_time
+from itertools import pairwise
 from pathlib import Path
 from threading import Event as StopEvent
 
@@ -28,6 +29,7 @@ class Settings:
     odds_minutes_before: list[int]
     check_minutes_before: list[int]
     post_race_delay_minutes: int = 20
+    odds_seconds_last_5_minutes: list[int] = field(default_factory=lambda: [0])
 
     @classmethod
     def read(cls, path: Path):
@@ -41,6 +43,14 @@ class Settings:
         delay = settings.post_race_delay_minutes
         if type(delay) is not int or not 0 < delay < 1440:
             raise ValueError("Invalid post-race delay")
+        seconds = settings.odds_seconds_last_5_minutes
+        if (
+            not isinstance(seconds, list)
+            or not seconds
+            or any(type(s) is not int or not 0 <= s < 60 for s in seconds)
+            or seconds != sorted(set(seconds))
+        ):
+            raise ValueError("Invalid odds seconds for last five minutes")
         for kind, offsets in settings.offsets():
             if (
                 not isinstance(offsets, list)
@@ -62,17 +72,18 @@ class Event:
     post: datetime
     rid: str
     kind: str
+    deadline: datetime
 
     @property
     def after_post(self):
         return self.kind in ("result", "post_odds")
 
     def priority(self):
-        # Finish time-sensitive pre-race requests before collecting results.
+        # Among requests already due in this minute, prioritize the closest post.
         return (
-            self.due,
             self.after_post,
             self.post,
+            self.due,
             self.rid,
             self.kind in ("odds", "post_odds"),
         )
@@ -83,17 +94,26 @@ def plan(settings, rid, post, since, end):
     if post > end:
         logger.warning("Beyond live window: %s %s", rid, post)
         return []
-    events = [
-        Event(post - offset * MINUTE, post, rid, kind)
-        for kind, offsets in settings.offsets()
-        for offset in offsets
-        if post - offset * MINUTE >= since
-        and not (kind == "check" and offset in settings.entry_minutes_before)
-    ]
+    events = []
+    for kind, offsets in settings.offsets():
+        for offset in offsets:
+            if kind == "check" and offset in settings.entry_minutes_before:
+                continue
+            minute = post - offset * MINUTE
+            seconds = (
+                settings.odds_seconds_last_5_minutes
+                if kind == "odds" and offset <= 5
+                else [0]
+            )
+            for second, until in pairwise([*seconds, 60]):
+                due = minute + timedelta(seconds=second)
+                deadline = minute + timedelta(seconds=until)
+                if due >= since:
+                    events.append(Event(due, post, rid, kind, deadline))
     due = post + settings.post_race_delay_minutes * MINUTE
     if since <= due < end:
-        events.append(Event(due, post, rid, "result"))
-        events.append(Event(due, post, rid, "post_odds"))
+        events.append(Event(due, post, rid, "result", end))
+        events.append(Event(due, post, rid, "post_odds", end))
     return events
 
 
@@ -160,7 +180,7 @@ def _collect(writer, client, settings, now, sleep, stopping):
     errors = 0
     journaled = 0
     while (discover or pending) and not stopping.is_set() and now() < end:
-        pending.sort(key=Event.priority)
+        pending.sort(key=lambda event: event.due)
         if not pending or pending[0].due > now():
             if not discover:
                 # Recheck wall time during long waits in case the clock was adjusted.
@@ -181,20 +201,18 @@ def _collect(writer, client, settings, now, sleep, stopping):
             pending.extend(plan(settings, rid, post, since, end))
             continue
 
-        # Journal each success immediately. Publish the slot together so a
-        # result and its final quote reach the monthly file in one update.
-        due = pending[0].due
-        slot = [event for event in pending if event.due == due]
-        pending = [event for event in pending if event.due != due]
-        invalidated = set()
-        for event in slot:
-            if stopping.is_set():
+        # Recheck the clock between requests. A short-interval quote may become
+        # due while another venue is collecting results. Never wait to flush.
+        minute_end = pending[0].due.replace(second=0, microsecond=0) + MINUTE
+        while not stopping.is_set():
+            current = now()
+            ready = [e for e in pending if e.due <= current and e.due < minute_end]
+            if not ready:
                 break
-            rid = event.rid
-            if rid in invalidated:
-                continue
-            deadline = end if event.after_post else min(end, due + MINUTE, event.post)
-            if now() >= deadline:
+            event = min(ready, key=Event.priority)
+            pending.remove(event)
+            rid, due = event.rid, event.due
+            if current >= event.deadline:
                 logger.warning("Expired %s %s at %s", event.kind, rid, due)
                 errors += 1
                 continue
@@ -226,13 +244,19 @@ def _collect(writer, client, settings, now, sleep, stopping):
                         errors += 1
                         continue
                     writer.stage(event.kind, row)
+                    logger.info(
+                        "Live quote race=%s due=%s collected_at=%s source_time=%s",
+                        rid,
+                        due,
+                        row["collected_at"][0].as_py(),
+                        row["source_time"][0].as_py(),
+                    )
                     continue
                 race, runners = read_card(client, rid)
             except ks.DataNotFoundError as exc:
                 logger.warning("Unavailable %s %s: %s", event.kind, rid, exc)
                 # A closed odds market alone does not imply a cancelled race.
                 if event.kind in ("entry", "check"):
-                    invalidated.add(rid)
                     pending = [e for e in pending if e.rid != rid]
                 continue
             except ks.KeibaScraperError:
@@ -243,7 +267,6 @@ def _collect(writer, client, settings, now, sleep, stopping):
             post = datetime.combine(day, race["race_time"], JST)
             changed = post != event.post
             if changed:
-                invalidated.add(rid)
                 logger.info("Rescheduling %s from %s to %s", rid, event.post, post)
                 pending = [e for e in pending if e.rid != rid]
                 pending.extend(plan(settings, rid, post, now(), end))

@@ -24,11 +24,20 @@ def at(value):
     )
 
 
+def last_five_minutes(post):
+    return [
+        (at(post) - m * live.MINUTE).strftime("%H:%M")
+        for m in range(5, 0, -1)
+        for _ in range(2)
+    ]
+
+
 class Day:
     def __init__(self, posts, start="08:30"):
         self.current = at(start)
         self.posts = posts
         self.calls = []
+        self.odds_at = []
         self.step = 0
         self.race_list = Mock(return_value=list(posts))
         self.exceptions = {}
@@ -67,6 +76,7 @@ class Day:
                 }
             ]
         assert kind == "odds"
+        self.odds_at.append((rid, stamp))
         markets = {m: [] for m in MARKETS}
         markets["win"] = [{"race_id": rid, "numbers": (1,), "odds": 3.4}]
         # Final prices are keyed by post time, not the time we fetched them.
@@ -106,6 +116,8 @@ def test_full_day_three_tracks_36_races(tmp_path):
     )
     entries = read_rows(partition(tmp_path, 2026, 12))
     quotes = read_history(history_path(tmp_path, RID))
+    # Two fetches in the same minute share the simulated source_time.
+    assert len(day.odds_at) == 504
     assert len(entries) == 36 and len(quotes) == 324
     assert summary(partition(tmp_path, 2026, 12))["pending_results"] == []
     assert len([k for k, r, t in day.calls if k == "result"]) == 36
@@ -126,7 +138,7 @@ def test_full_day_three_tracks_36_races(tmp_path):
         ]
         expected = [
             (stamp - m * live.MINUTE).strftime("%H:%M")
-            for m in (60, 30, 10, 5, 4, 3, 2, 1)
+            for m in (60, 30, 10, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1)
         ]
         assert day.quotes(rid) == expected + [
             (stamp + 20 * live.MINUTE).strftime("%H:%M")
@@ -149,7 +161,18 @@ def test_non_meeting_day_and_outside_window(tmp_path):
 def test_restart_skips_elapsed_slots(tmp_path):
     day = Day({RID: time(10), OTHER: time(9, 30)}, "09:55:15")
     day.run(tmp_path)
-    assert day.quotes() == ["09:56", "09:57", "09:58", "09:59", "10:20"]
+    assert [t.strftime("%H:%M:%S") for _, t in day.odds_at] == [
+        "09:55:40",
+        "09:56:10",
+        "09:56:40",
+        "09:57:10",
+        "09:57:40",
+        "09:58:10",
+        "09:58:40",
+        "09:59:10",
+        "09:59:40",
+        "10:20:00",
+    ]
     assert day.quotes(OTHER) == []
     assert [c for c in day.calls if c[0] == "result"] == [("result", RID, "10:20")]
     assert set(read_rows(partition(tmp_path, 2026, 12))) == {RID}
@@ -158,7 +181,7 @@ def test_restart_skips_elapsed_slots(tmp_path):
 def test_same_minute_prefers_odds_and_closer_post(tmp_path):
     late = "2026121309050401"
     day = Day({RID: time(10, 30), OTHER: time(10, 1), late: time(10, 50)})
-    day.run(tmp_path)
+    day.run(tmp_path, replace(SETTINGS, odds_seconds_last_5_minutes=[0]))
     assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
         ("odds", OTHER),
         ("entry", RID),
@@ -179,22 +202,14 @@ def test_reschedule_only_affected_race(tmp_path):
         "09:00",
         "09:30",
         "09:55",
-        "10:00",
-        "10:01",
-        "10:02",
-        "10:03",
-        "10:04",
+        *last_five_minutes("10:05"),
         "10:25",
     ]
     assert day.quotes(OTHER) == [
         "09:00",
         "09:30",
         "09:50",
-        "09:55",
-        "09:56",
-        "09:57",
-        "09:58",
-        "09:59",
+        *last_five_minutes("10:00"),
         "10:20",
     ]
     assert [c for c in day.calls if c[0] == "result"] == [
@@ -243,8 +258,15 @@ def test_odds_error_does_not_stop_other_slots(tmp_path):
 
 
 def test_skip_late_response_at_shutdown(tmp_path):
-    day = Day({RID: time(17), OTHER: time(17, 1)}, "16:58:01")
-    day.step = 65
+    day = Day({RID: time(17), OTHER: time(17, 1)}, "16:59:30")
+    load = day.load
+
+    def slow_quote(kind, rid):
+        if kind == "odds":
+            day.step = 25
+        return load(kind, rid)
+
+    day.load = slow_quote
     with pytest.raises(RuntimeError, match="1 failed"):
         day.run(tmp_path)
     assert not list(tmp_path.rglob("*.parquet"))
@@ -281,11 +303,7 @@ def test_start_after_opening_minute_does_not_backfill(tmp_path):
     assert day.quotes() == [
         "09:00",
         "09:20",
-        "09:25",
-        "09:26",
-        "09:27",
-        "09:28",
-        "09:29",
+        *last_five_minutes("09:30"),
         "09:50",
     ]
 
@@ -334,7 +352,7 @@ def test_result_cutoff_and_restart_after_post(tmp_path):
 def test_result_lower_priority_than_odds_and_entry_same_minute(tmp_path):
     late = "2026121309050401"
     day = Day({RID: time(9, 40), OTHER: time(10, 1), late: time(10, 50)})
-    day.run(tmp_path)
+    day.run(tmp_path, replace(SETTINGS, odds_seconds_last_5_minutes=[0]))
     assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
         ("odds", OTHER),
         ("entry", late),
@@ -454,5 +472,113 @@ def test_utc_host_and_clock_adjustment_keep_three_minute_slot(tmp_path):
         tmp_path, day, SETTINGS, now=lambda: day.current.astimezone(UTC), sleep=sleep
     )
     day.race_list.assert_called_once_with(2026, 12, 13)
-    assert adjusted and calls[5] == at("09:27")
-    assert day.quotes()[3:8] == ["09:25", "09:26", "09:27", "09:28", "09:29"]
+    assert adjusted and calls[7:9] == [at("09:27:10"), at("09:27:40")]
+    assert calls[5:7] == [at("09:26:15"), at("09:26:40")]
+
+
+def test_two_quotes_per_minute_replace_same_key_with_later_value(tmp_path):
+    day = Day({RID: time(15, 40)})
+    load = day.load
+
+    def moving(kind, rid):
+        data = load(kind, rid)
+        if kind == "odds" and day.current < at("15:40"):
+            data["win"][0]["odds"] = 2.4 if day.current.second == 40 else 2.1
+        return data
+
+    day.load = moving
+    day.run(tmp_path)
+    assert [t.strftime("%H:%M:%S") for _, t in day.odds_at] == [
+        "14:40:00",
+        "15:10:00",
+        "15:30:00",
+        "15:35:10",
+        "15:35:40",
+        "15:36:10",
+        "15:36:40",
+        "15:37:10",
+        "15:37:40",
+        "15:38:10",
+        "15:38:40",
+        "15:39:10",
+        "15:39:40",
+        "16:00:00",
+    ]
+    saved = read_history(history_path(tmp_path, RID))
+    assert len(saved) == 9
+    for m in range(35, 40):
+        assert saved[RID, f"15{m}"]["win"][0].as_py()[0]["odds"] == 2.4
+
+
+def test_overdue_first_quote_does_not_run_in_second_slot(tmp_path):
+    day = Day({RID: time(10)}, "09:59:00")
+    load = day.load
+
+    def slow_discovery(kind, rid):
+        data = load(kind, rid)
+        if kind == "entry":
+            day.sleep(41)
+        return data
+
+    day.load = slow_discovery
+    with pytest.raises(RuntimeError, match="1 failed"):
+        day.run(tmp_path)
+    assert day.odds_at == [(RID, at("09:59:41")), (RID, at("10:20"))]
+
+
+def test_quote_due_during_other_venue_work_precedes_result(tmp_path):
+    late = "2026121309050401"
+    day = Day({RID: time(9, 40), OTHER: time(10, 1), late: time(10, 30)}, "09:58")
+    day.step = 5
+    day.run(tmp_path)
+    assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
+        ("entry", late),
+        ("odds", late),
+        ("odds", OTHER),
+        ("result", RID),
+        ("odds", RID),
+        ("odds", OTHER),
+    ]
+    assert [
+        t for r, t in day.odds_at if r == OTHER and t.hour == 10 and t.minute == 0
+    ] == [
+        at("10:00:10"),
+        at("10:00:40"),
+    ]
+    assert summary(partition(tmp_path, 2026, 12))["missing_odds"] == []
+
+
+def test_seconds_config_validation_and_legacy_default(tmp_path):
+    path = tmp_path / "live.toml"
+    text = CONFIG.read_text()
+    key = "odds_seconds_last_5_minutes = [10, 40]"
+    path.write_text(text.replace(key, ""))
+    assert live.Settings.read(path).odds_seconds_last_5_minutes == [0]
+    for bad in ("[]", "[true]", "[-1]", "[60]", "[10, 10]", "[40, 10]", "5"):
+        path.write_text(text.replace("[10, 40]", bad))
+        with pytest.raises(ValueError, match="odds seconds"):
+            live.Settings.read(path)
+
+
+def test_new_source_time_survives_and_failed_first_poll_does_not_block_second(tmp_path):
+    day = Day({RID: time(10)}, "09:58:00")
+    load = day.load
+
+    def quote(kind, rid):
+        data = load(kind, rid)
+        if kind == "odds" and day.current == at("09:58:10"):
+            raise ks.FetchError("offline")
+        if kind == "odds" and day.current < at("10:00"):
+            data["source_time"] = {
+                at("09:58:40"): time(9, 57),
+                at("09:59:10"): time(9, 58),
+                at("09:59:40"): time(9, 59),
+            }[day.current]
+        return data
+
+    day.load = quote
+    with pytest.raises(RuntimeError, match="1 failed"):
+        day.run(tmp_path)
+    assert set(read_history(history_path(tmp_path, RID))) == {
+        (RID, stamp) for stamp in ("0957", "0958", "0959", "1000")
+    }
