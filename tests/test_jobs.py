@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from unittest.mock import MagicMock, call
 
 import keibascraper as ks
@@ -9,7 +9,7 @@ import pytest
 
 from keiba_collector import jobs
 from keiba_collector.__main__ import CloudFormatter, main
-from keiba_collector.odds import history_path, read_history
+from keiba_collector.odds import JST, history_path, read_history
 from keiba_collector.storage import MARKETS, partition, read_rows, summary
 
 HID = "2022100001"
@@ -166,6 +166,9 @@ def test_weekly_only_tomorrow_and_preserves_daytime(tmp_path, client, monkeypatc
     tomorrow = "2027010106010101"
     later = "2027010206010201"
     client.load.return_value = prices(tomorrow, time(8, 30))
+    monkeypatch.setattr(
+        "keiba_collector.odds.now_jst", lambda: datetime(2027, 1, 1, 8, 30, tzinfo=JST)
+    )
     jobs.odds(tmp_path, tomorrow)
     path = history_path(tmp_path, tomorrow)
     for value in (3.1, 4.5):

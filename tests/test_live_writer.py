@@ -84,11 +84,11 @@ def test_restart_between_files_or_cleanup(tmp_path, monkeypatch, failure):
             w.race("result", RACE, RUNNERS)
             w.stage("post_odds", quote())
     assert lw.Store(tmp_path).pending()
-    assert len(read_history(history_path(tmp_path, RID))) == 1
+    assert list(read_history(history_path(tmp_path, RID))) == [(RID, "9999")]
     with lw.live_writer(tmp_path):
         pass
     assert not lw.Store(tmp_path).pending()
-    assert len(read_history(history_path(tmp_path, RID))) == 1
+    assert list(read_history(history_path(tmp_path, RID))) == [(RID, "9999")]
     path = partition(tmp_path, 2026, 12)
     assert summary(path)["missing_odds"] == []
     rows = read_rows(path)
@@ -104,13 +104,21 @@ def test_replay_keeps_newer_odds_and_completed_result(tmp_path):
     w.race("entry", RACE, RUNNERS)
     w.stage("odds", quote())
     save_races(tmp_path, {"202612": [("result", RACE, RUNNERS)]})
-    save_history(tmp_path, [quote(11)])
+    latest = quote(10, 20).set_column(
+        2,
+        "collected_at",
+        pa.array(
+            [datetime(2026, 12, 13, 10, 20, 40, tzinfo=JST)],
+            type=HISTORY.field("collected_at").type,
+        ),
+    )
+    save_history(tmp_path, [latest.set_column(1, "source_time", pa.array(["1020"]))])
     with lw.live_writer(tmp_path):
         pass
     assert not store.pending()
     assert summary(partition(tmp_path, 2026, 12))["pending_results"] == []
-    saved = read_history(history_path(tmp_path, RID))[RID, "1000"]
-    assert saved["collected_at"][0].as_py().hour == 11
+    saved = read_history(history_path(tmp_path, RID))[RID, "1020"]
+    assert saved["collected_at"][0].as_py().second == 40
 
 
 def test_bad_journal_does_not_disappear(tmp_path):
@@ -145,7 +153,7 @@ def test_generation_conflict_reloads_before_retry(tmp_path, monkeypatch):
         if if_generation_match == 0:
             raise PreconditionFailed("created elsewhere")
         assert if_generation_match == 7
-        assert set(read_history(Path(name))) == {(RID, "0959"), (RID, "1000")}
+        assert set(read_history(Path(name))) == {(RID, "0959"), (RID, "1020")}
 
     blob.upload_from_filename.side_effect = upload
     monkeypatch.setenv("LIVE_BUCKET", "test-bucket")

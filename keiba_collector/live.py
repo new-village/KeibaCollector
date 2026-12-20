@@ -15,7 +15,7 @@ from threading import Event as StopEvent
 import keibascraper as ks
 
 from .live_writer import live_writer
-from .odds import JST, fetch_odds
+from .odds import JST, daily_time, fetch_odds
 
 logger = logging.getLogger(__name__)
 MINUTE = timedelta(minutes=1)
@@ -29,6 +29,9 @@ class Settings:
     odds_minutes_before: list[int]
     check_minutes_before: list[int]
     post_race_delay_minutes: int = 20
+    odds_minutes_after: list[int] = field(default_factory=list)
+    odds_window_second: int | None = None
+    # Compatibility for operators with a custom pre-window TOML.
     odds_seconds_last_5_minutes: list[int] = field(default_factory=lambda: [0])
 
     @classmethod
@@ -43,6 +46,13 @@ class Settings:
         delay = settings.post_race_delay_minutes
         if type(delay) is not int or not 0 < delay < 1440:
             raise ValueError("Invalid post-race delay")
+        second = settings.odds_window_second
+        if second is not None and (
+            type(second) is not int
+            or not 0 <= second < 60
+            or "odds_seconds_last_5_minutes" in data
+        ):
+            raise ValueError("Invalid odds window second")
         seconds = settings.odds_seconds_last_5_minutes
         if (
             not isinstance(seconds, list)
@@ -52,18 +62,22 @@ class Settings:
         ):
             raise ValueError("Invalid odds seconds for last five minutes")
         for kind, offsets in settings.offsets():
+            minimum = 0 if kind == "observation" else 1
             if (
                 not isinstance(offsets, list)
-                or any(type(m) is not int or not 0 < m < 1440 for m in offsets)
+                or any(type(m) is not int or not minimum <= m < 1440 for m in offsets)
                 or len(set(offsets)) != len(offsets)
             ):
                 raise ValueError(f"Invalid {kind} offsets")
+        if any(m >= delay for m in settings.odds_minutes_after):
+            raise ValueError("Observation must precede final odds")
         return settings
 
     def offsets(self):
         yield "odds", self.odds_minutes_before
         yield "entry", self.entry_minutes_before
         yield "check", self.check_minutes_before
+        yield "observation", self.odds_minutes_after
 
 
 @dataclass(frozen=True)
@@ -76,7 +90,7 @@ class Event:
 
     @property
     def after_post(self):
-        return self.kind in ("result", "post_odds")
+        return self.kind in ("result", "post_odds", "observation")
 
     def priority(self):
         # Among requests already due in this minute, prioritize the closest post.
@@ -99,12 +113,13 @@ def plan(settings, rid, post, since, end):
         for offset in offsets:
             if kind == "check" and offset in settings.entry_minutes_before:
                 continue
-            minute = post - offset * MINUTE
-            seconds = (
-                settings.odds_seconds_last_5_minutes
-                if kind == "odds" and offset <= 5
-                else [0]
-            )
+            minute = post + (offset if kind == "observation" else -offset) * MINUTE
+            seconds = [0]
+            if kind == "observation" or (kind == "odds" and offset <= 10):
+                if settings.odds_window_second is not None:
+                    seconds = [settings.odds_window_second]
+                elif kind == "odds" and offset <= 5:
+                    seconds = settings.odds_seconds_last_5_minutes
             for second, until in pairwise([*seconds, 60]):
                 due = minute + timedelta(seconds=second)
                 deadline = minute + timedelta(seconds=until)
@@ -179,6 +194,7 @@ def _collect(writer, client, settings, now, sleep, stopping):
     pending = []
     errors = 0
     journaled = 0
+    result_posts = {}
     while (discover or pending) and not stopping.is_set() and now() < end:
         pending.sort(key=lambda event: event.due)
         if not pending or pending[0].due > now():
@@ -234,22 +250,32 @@ def _collect(writer, client, settings, now, sleep, stopping):
                     ):
                         raise ks.ParseError(f"Inconsistent result: {rid}")
                     writer.race("result", race, runners)
+                    if race.get("race_time"):
+                        result_posts[rid] = race["race_time"]
                     continue
-                if event.kind in ("odds", "post_odds"):
-                    row = fetch_odds(client, rid)
+                if event.kind in ("odds", "observation", "post_odds"):
+                    row = fetch_odds(client, rid, now=now)
                     if row is None:
                         continue
                     if not event.after_post and now() >= min(event.post, end):
                         logger.warning("Discarding late pre-race odds for %s", rid)
                         errors += 1
                         continue
-                    writer.stage(event.kind, row)
+                    # +0:30 and +1:30 are observations, even with a post-time stamp.
+                    confirmed_post = result_posts.get(rid, event.post.time())
+                    final = event.kind == "post_odds" and (
+                        row["source_time"][0].as_py() == confirmed_post.strftime("%H%M")
+                    )
+                    if event.kind == "post_odds" and not final:
+                        logger.warning("No confirmed post-time odds for %s", rid)
+                    writer.stage("post_odds" if final else "odds", row)
                     logger.info(
-                        "Live quote race=%s due=%s collected_at=%s source_time=%s",
+                        "Live quote race=%s due=%s collected_at=%s source_time=%s stored_time=%s",
                         rid,
                         due,
                         row["collected_at"][0].as_py(),
                         row["source_time"][0].as_py(),
+                        daily_time(row, final=final),
                     )
                     continue
                 race, runners = read_card(client, rid)

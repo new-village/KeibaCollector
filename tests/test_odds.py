@@ -1,4 +1,4 @@
-from datetime import date, time
+from datetime import date, datetime, time
 from unittest.mock import MagicMock
 
 import keibascraper as ks
@@ -7,7 +7,7 @@ import pytest
 
 from keiba_collector.__main__ import main
 from keiba_collector.jobs import CollectionFailures, collect_month, odds, today
-from keiba_collector.odds import history_path, read_history
+from keiba_collector.odds import JST, history_path, read_history
 from keiba_collector.storage import MARKETS, partition, read_rows
 
 RID = "2025060105021201"
@@ -30,7 +30,13 @@ def prices(stamp, value=2.5, rid=RID):
     return data
 
 
-def test_whole_snapshot_uses_outer_time(tmp_path, client, monkeypatch):
+def clock(monkeypatch, *times):
+    moments = iter(datetime.fromisoformat(t).replace(tzinfo=JST) for t in times)
+    monkeypatch.setattr("keiba_collector.odds.now_jst", lambda: next(moments))
+
+
+def test_whole_snapshot_uses_collection_minute(tmp_path, client, monkeypatch):
+    clock(monkeypatch, "2025-06-01 09:06:31.123456")
     data = prices(time(9, 5))
     data["win"][0]["source_time"] = time(9, 4)
     data["trifecta"] = [
@@ -44,8 +50,9 @@ def test_whole_snapshot_uses_outer_time(tmp_path, client, monkeypatch):
     main()
     client.load.assert_called_once_with("odds", RID)
     rows = read_history(history_path(tmp_path, RID))
-    assert list(rows) == [(RID, "0905")]
-    row = rows[RID, "0905"].to_pylist()[0]
+    assert list(rows) == [(RID, "0906")]
+    row = rows[RID, "0906"].to_pylist()[0]
+    assert row["collected_at"].microsecond == 123456
     assert row["win"][0]["source_time"] == time(9, 4)
     assert row["trifecta"][0]["numbers"] == [3, 1, 2]
     assert row["place"] == []
@@ -53,7 +60,14 @@ def test_whole_snapshot_uses_outer_time(tmp_path, client, monkeypatch):
     assert not partition(tmp_path, 2025, 6).exists()
 
 
-def test_upsert_by_race_and_minute(tmp_path, client):
+def test_upsert_by_race_and_minute(tmp_path, client, monkeypatch):
+    clock(
+        monkeypatch,
+        "2025-06-01 09:05:10",
+        "2025-06-01 09:05:20",
+        "2025-06-01 09:05:40",
+        "2025-06-01 09:08:30",
+    )
     first = prices(time(9, 5))
     first["place"] = [
         {"race_id": RID, "numbers": (1,), "odds_min": 1.1, "odds_max": 1.3}
@@ -61,8 +75,8 @@ def test_upsert_by_race_and_minute(tmp_path, client):
     client.load.side_effect = [
         first,
         prices(time(9, 5), rid=OTHER),
-        prices(time(9, 8)),
-        prices(time(9, 5), 3.0),
+        prices(time(9, 4), 3.0),
+        prices(time(9, 4)),
     ]
     odds(tmp_path, RID)
     odds(tmp_path, OTHER)
@@ -75,26 +89,36 @@ def test_upsert_by_race_and_minute(tmp_path, client):
     assert rows[RID, "0908"]["win"][0].as_py()[0]["odds"] == 2.5
 
 
-def test_collect_final_after_live_preserves_quotes_and_month(tmp_path, client):
+def test_collect_final_after_live_preserves_quotes_and_month(
+    tmp_path, client, monkeypatch
+):
+    clock(monkeypatch, "2025-06-01 09:35:31", "2025-06-02 10:00", "2025-06-03 11:00")
     client.load.return_value = prices(time(9, 35))
     odds(tmp_path, RID)
     final = prices(time(9, 40), 3.8)
     client.race_list.return_value = [RID]
     client.load.side_effect = [
-        ({"race_id": RID}, [{"race_id": RID, "horse_id": "2022100001"}]),
+        (
+            {"race_id": RID, "race_time": time(9, 40)},
+            [{"race_id": RID, "horse_id": "2022100001"}],
+        ),
         final,
     ]
     collect_month(client, tmp_path, 2025, 6, today(), CollectionFailures())
     rows = read_history(history_path(tmp_path, RID))
-    assert list(rows) == [(RID, "0935"), (RID, "0940")]
-    assert rows[RID, "0940"]["win"][0].as_py()[0]["source_time"] == time(9, 40)
+    assert list(rows) == [(RID, "0935"), (RID, "9999")]
+    assert rows[RID, "9999"]["win"][0].as_py()[0]["source_time"] == time(9, 40)
     month = partition(tmp_path, 2025, 6)
-    assert read_rows(month)[RID]["odds"][0]["win"].equals(rows[RID, "0940"]["win"][0])
+    assert read_rows(month)[RID]["odds"][0]["win"].equals(rows[RID, "9999"]["win"][0])
     before = month.read_bytes()
     client.load.side_effect = None
-    client.load.return_value = prices(time(9, 36))
+    client.load.return_value = prices(time(9, 40))
     odds(tmp_path, RID)
     assert month.read_bytes() == before
+    assert list(read_history(history_path(tmp_path, RID))) == [
+        (RID, "0935"),
+        (RID, "9999"),
+    ]
 
 
 def test_missing_time_or_empty_does_not_overwrite(tmp_path, client):
@@ -154,6 +178,13 @@ def test_advance_live_and_final_via_scraper(tmp_path, monkeypatch):
 
     monkeypatch.setattr("keibascraper.jra.today", lambda: date(2025, 6, 1))
     monkeypatch.setattr(ks.Client, "_request", screen)
+    clock(
+        monkeypatch,
+        "2025-05-31 09:05",
+        "2025-05-31 18:00",
+        "2025-06-01 09:06:31",
+        "2025-06-02 12:00",
+    )
     for label, price in [
         ("5月31日 09時05分現在オッズ", 4.0),
         ("前日18時00分現在オッズ", 3.8),
@@ -162,7 +193,49 @@ def test_advance_live_and_final_via_scraper(tmp_path, monkeypatch):
     ]:
         odds(tmp_path, RID)
     rows = read_history(history_path(tmp_path, RID))
-    assert list(rows) == [(RID, "0000"), (RID, "0905"), (RID, "0940")]
+    assert list(rows) == [(RID, "0000"), (RID, "0906"), (RID, "9999")]
     quotes = [row["win"][0].as_py()[0] for row in rows.values()]
     assert [q["odds"] for q in quotes] == [3.8, 3.5, 3.2]
     assert [q["source_time"] for q in quotes] == [time.min, time(9, 5), time(9, 40)]
+
+
+def test_manual_final_replaces_only_9999(tmp_path, client, monkeypatch):
+    from keiba_collector.jobs import save_races
+
+    save_races(
+        tmp_path,
+        {
+            "202506": [
+                (
+                    "result",
+                    {"race_id": RID, "race_time": time(9, 40)},
+                    [{"race_id": RID, "horse_id": "2022100001"}],
+                )
+            ]
+        },
+    )
+    clock(
+        monkeypatch, "2025-06-01 09:39:33", "2025-06-01 10:00:03", "2025-06-01 10:01:14"
+    )
+    for stamp, price in [(time(9, 38), 2.4), (time(9, 40), 2.5), (time(9, 40), 2.6)]:
+        client.load.return_value = prices(stamp, price)
+        odds(tmp_path, RID)
+    saved = read_history(history_path(tmp_path, RID))
+    assert list(saved) == [(RID, "0939"), (RID, "9999")]
+    assert saved[RID, "9999"]["win"][0].as_py()[0]["odds"] == 2.6
+
+
+def test_history_unconfirmed_quote_keeps_retry_open(tmp_path, client):
+    from keiba_collector.storage import summary
+
+    client.race_list.return_value = [RID]
+    client.load.side_effect = [
+        (
+            {"race_id": RID, "race_time": time(9, 40)},
+            [{"race_id": RID, "horse_id": "2022100001"}],
+        ),
+        prices(time(9, 39)),
+    ]
+    collect_month(client, tmp_path, 2025, 6, date(2025, 7, 1), CollectionFailures())
+    assert summary(partition(tmp_path, 2025, 6))["missing_odds"] == [RID]
+    assert not history_path(tmp_path, RID).exists()

@@ -1,4 +1,4 @@
-"""Store a whole OddsData response under its race ID and representative minute."""
+"""Store a whole OddsData response under its race ID and collection minute."""
 
 import logging
 from collections import defaultdict
@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .ids import JRA
-from .storage import MARKETS, SCHEMA, write_table
+from .storage import MARKETS, SCHEMA, partition, write_table
 
 logger = logging.getLogger(__name__)
 JST = ZoneInfo("Asia/Tokyo")
@@ -36,11 +36,16 @@ def history_path(root: Path, rid: str) -> Path:
     )
 
 
-def fetch_odds(client, rid):
+def now_jst():
+    return datetime.now(JST)
+
+
+def fetch_odds(client, rid, *, now=None):
     """Return a single-row Arrow table, or None before the first usable quote."""
     if not JRA.fullmatch(rid):
         raise ValueError(f"Expected a JRA race ID: {rid}")
     data = client.load("odds", rid)
+    collected = (now or now_jst)().astimezone(JST)
     if (
         data.keys() != ks.OddsData.__required_keys__
         or data["race_id"] != rid
@@ -52,13 +57,31 @@ def fetch_odds(client, rid):
         logger.warning("No timestamped odds for %s", rid)
         return None
     # KeibaScraper normalizes advance odds to midnight and final odds to post time.
-    # Preserve the per-quote times, even when they differ from the snapshot key.
+    # Keep the representative stamp until final validation and logging are complete.
     row = {
         **data,
         "source_time": stamp.strftime("%H%M"),
-        "collected_at": datetime.now(JST),
+        "collected_at": collected,
     }
     return pa.Table.from_pylist([row], schema=HISTORY)
+
+
+def daily_time(row, *, final=False):
+    return (
+        "9999"
+        if final
+        else row["collected_at"][0].as_py().astimezone(JST).strftime("%H%M")
+    )
+
+
+def daily_quote(row, *, final=False):
+    """Change only the outer key. Per-ticket JRA times stay intact."""
+    stamp = daily_time(row, final=final)
+    return row.set_column(
+        HISTORY.get_field_index("source_time"),
+        HISTORY.field("source_time"),
+        pa.array([stamp]),
+    )
 
 
 def read_history(path):
@@ -82,7 +105,13 @@ def save_history(root, observations, *, prefer_newer=False):
     for row in observations:
         rid = row["race_id"][0].as_py()
         stamp = row["source_time"][0].as_py()
-        days[history_path(root, rid)][rid, stamp] = row
+        updates = days[history_path(root, rid)]
+        previous = updates.get((rid, stamp))
+        if (
+            previous is None
+            or row["collected_at"][0].as_py() >= previous["collected_at"][0].as_py()
+        ):
+            updates[rid, stamp] = row
     for path, updates in days.items():
         rows = read_history(path)
         for key, row in updates.items():
@@ -95,10 +124,31 @@ def save_history(root, observations, *, prefer_newer=False):
         logger.info("Saved %s snapshots=%d updated=%d", path, len(rows), len(updates))
 
 
+def is_final(root, rid, row):
+    """Standalone odds has no live schedule. Check saved post time on race day."""
+    collected = row["collected_at"][0].as_py()
+    day = collected.strftime("%Y%m%d")
+    if rid[:8] != day:
+        return rid[:8] < day
+    path = partition(root, collected.year, collected.month)
+    if not path.exists():
+        return False
+    with pq.ParquetFile(path) as file:
+        cards = file.read(columns=["race_id", "race_time"]).to_pylist()
+    post = next((r["race_time"] for r in cards if r["race_id"] == rid), None)
+    return bool(
+        post
+        and collected.time() >= post
+        and row["source_time"][0].as_py() == post.strftime("%H%M")
+    )
+
+
 def ingest_odds(root, client, ids):
     snapshots = []
     for rid in dict.fromkeys(ids):
         row = fetch_odds(client, rid)
         if row is not None:
+            if row["source_time"][0].as_py() != "0000":
+                row = daily_quote(row, final=is_final(root, rid, row))
             snapshots.append(row)
     save_history(root, snapshots)

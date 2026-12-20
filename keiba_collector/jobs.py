@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 
 from .ids import JRA, is_synthetic
 from .merge import apply_race, with_column
-from .odds import fetch_odds, ingest_odds, save_history
+from .odds import daily_quote, fetch_odds, ingest_odds, save_history
 from .storage import MARKETS, partition, publish, read_rows, replace_horses, summary
 
 logger = logging.getLogger(__name__)
@@ -282,7 +282,12 @@ def collect_month(
             continue
         if snapshot is None:
             continue
-        observations.append(snapshot)
+        post = rows[rid]["race_time"][0].as_py()
+        stamp = snapshot["source_time"][0].as_py()
+        if stamp == "0000" or (post and stamp != post.strftime("%H%M")):
+            logger.warning("No confirmed post-time odds for %s", rid)
+            continue
+        observations.append(daily_quote(snapshot, final=True))
         rows[rid] = with_odds(rows[rid], snapshot)
         if index % 50 == 0:
             logger.info("Collected %d/%d", index, len(ids))

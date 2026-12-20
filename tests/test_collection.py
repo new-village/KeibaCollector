@@ -36,7 +36,7 @@ class Fake:
                 bet: [{"race_id": rid, "numbers": (1, 2, 3), "odds": 123.4}]
                 for bet in get_args(ks.BetType)
             }
-            return dict(odds, race_id=rid, source_time=time(10, 5))
+            return dict(odds, race_id=rid, source_time=time(12, 5))
         assert kind == "result"
         self.calls.append(rid)
         if rid.endswith("02") and self.failure:

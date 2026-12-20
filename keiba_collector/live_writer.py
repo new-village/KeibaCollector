@@ -21,7 +21,7 @@ from google.cloud.storage.retry import DEFAULT_RETRY
 
 from .ids import JRA
 from .jobs import save_races
-from .odds import HISTORY, JST, history_path, save_history
+from .odds import HISTORY, JST, daily_quote, history_path, save_history
 from .storage import SCHEMA, partition
 
 logger = logging.getLogger(__name__)
@@ -155,7 +155,9 @@ def publish_batch(store, names, *, replay):
         if not JRA.fullmatch(rid):
             raise ValueError(f"Invalid live ID: {rid}")
         if kind in ("odds", "post_odds"):
-            quotes[history_path(store.root, rid)].append(table)
+            quotes[history_path(store.root, rid)].append(
+                daily_quote(table, final=kind == "post_odds")
+            )
             if kind == "post_odds":
                 final[rid] = table
         elif kind in ("entry", "result"):
