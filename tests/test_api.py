@@ -142,6 +142,10 @@ def test_counts_and_periods(api, tmp_path):
         "payouts": 1,
         "horses": 1,
         "odds_races": 1,
+        "advance_odds_races": 1,
+        "intraday_odds_races": 1,
+        "intraday_odds": 2,
+        "final_odds_races": 0,
         "odds": 3,
         "earliest_race_date": "2025-06-01",
         "latest_result_date": "2025-06-02",
@@ -260,3 +264,57 @@ def test_odds_only_period(tmp_path):
             is year["latest_result_date"]
             is None
         )
+
+
+def test_quality_distinguishes_failures_pending_and_verified_cancellations(tmp_path):
+    cancelled = "2026020705010308"
+    other = "2026020705010307"
+    pending = "2026020705010306"
+    completed = "2026020705010305"
+    save(
+        tmp_path,
+        [{"race_id": rid} for rid in (cancelled, other, pending, completed)],
+        pending=[cancelled, other, pending],
+        missing=[cancelled, other],
+    )
+    with TestClient(create_app(tmp_path)) as api:
+        report = api.get("/quality?year=2026&month=2").json()
+        assert report["results"]["expected"] == 3
+        assert report["results"]["missing_ids"] == [pending, other]
+        assert report["cancelled"] == {"count": 1, "ids": [cancelled]}
+        assert report["result_failures"] == {"count": 1, "ids": [other]}
+        assert report["pending_results"] == {"count": 1, "ids": [pending]}
+        assert report["odds"]["missing"] == 0
+        assert report["final_odds"]["missing_ids"] == [completed]
+        limited = api.get("/quality?limit=0").json()
+        for key in ("cancelled", "result_failures", "pending_results"):
+            assert limited[key] == {"count": 1, "ids": []}
+        assert api.get("/quality?year=2025").json()["cancelled"]["count"] == 0
+
+
+def test_odds_breakdown_per_race_and_period(api, tmp_path):
+    rows = [
+        {"race_id": rid, "source_time": stamp}
+        for rid, stamp in [
+            (A, "0000"),
+            (A, "1000"),
+            (A, "1001"),
+            (A, "9999"),
+            (B, "9999"),
+            (C, "2460"),
+            (C, None),
+        ]
+    ]
+    write_table(history_path(tmp_path, A), pa.Table.from_pylist(rows, schema=HISTORY))
+    for report in [
+        api.get("/stats").json(),
+        *[
+            api.get("/stats/" + period).json()[0]
+            for period in ("yearly", "monthly", "daily")
+        ],
+    ]:
+        assert report["odds"] == 7
+        assert report["odds_races"] == 3
+        assert report["advance_odds_races"] == report["intraday_odds_races"] == 1
+        assert report["intraday_odds"] == report["final_odds_races"] == 2
+    assert api.get("/quality").json()["final_odds"]["missing_ids"] == [D]

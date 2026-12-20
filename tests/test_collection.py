@@ -354,3 +354,41 @@ def test_quick_load_only_skips_saved_profiles(tmp_path, client, monkeypatch, cap
 
     batch.history(tmp_path, 2025, 2)
     assert client.events == [("horse", first), ("horse", second)]
+
+
+def test_confirmed_cancellations_never_requested_or_retried(
+    tmp_path, client, monkeypatch
+):
+    real = "2026020705010307"
+    cancelled = [f"20260207050103{n:02}" for n in range(8, 13)] + ["2026020810010604"]
+    monkeypatch.setattr(client, "race_list", lambda *args: [real, *cancelled])
+    batch.history(tmp_path, 2026, 2)
+    assert client.calls == [real]
+    path = partition(tmp_path, 2026, 2)
+    assert summary(path)["cancelled"] == cancelled
+    assert not summary(path)["missing"]
+    before = path.read_bytes()
+    batch.history(tmp_path, 2026, 2, quick_load=True)
+    assert path.read_bytes() == before
+    assert client.calls == [real]
+    with TestClient(create_app(tmp_path)) as api:
+        report = api.get("/quality").json()
+        assert report["results"]["missing"] == 0
+        assert report["cancelled"]["ids"] == cancelled
+
+
+def test_history_preserves_today_and_still_detects_lost_past_results(
+    tmp_path, client, monkeypatch
+):
+    today = "2026030205010101"
+    monkeypatch.setattr(batch, "today", lambda: date(2026, 3, 2))
+    batch.store_entities(tmp_path, client, "result", [today])
+    batch.history(tmp_path, 2026, 3)
+    assert client.calls == [today, "2026030105010101", "2026030105010102"]
+    assert ("odds", today) not in client.events
+    path = partition(tmp_path, 2026, 3)
+    assert summary(path)["races"] == 3
+    assert summary(path)["missing_odds"] == [today]
+    monkeypatch.setattr(client, "race_list", lambda *args: [today])
+    with pytest.raises(ValueError, match="Calendar lost"):
+        batch.history(tmp_path, 2026, 3)

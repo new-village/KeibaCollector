@@ -19,6 +19,7 @@ for job in "${jobs[@]}"; do
     live) timeout=9h; env_vars+=",LIVE_BUCKET=$PROJECT_ID-$name" ;;
     *) timeout=10m ;;
   esac
+  if [[ "$job" != live ]]; then env_vars+=",BATCH_BUCKET=$PROJECT_ID-$name"; fi
   gcloud run jobs deploy "$name-$job" "${common[@]}" \
     --service-account="$name-job@$PROJECT_ID.iam.gserviceaccount.com" \
     --set-env-vars="$env_vars" --add-volume="$volume" --command="python,-m,keiba_collector,$job" \

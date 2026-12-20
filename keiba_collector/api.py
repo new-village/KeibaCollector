@@ -119,7 +119,7 @@ def create_app(root: Path, *, bucket=None) -> FastAPI:
         month: Month | None = None,
         limit: Annotated[int, Query(ge=0, le=1000)] = 100,
     ) -> stats.Quality:
-        """取得率と重複件数。limit は各 missing_ids の最大件数です。"""
+        """取得率と結果未取得の内訳。odds は月別、final_odds は日別の確定分。limit は各ID一覧の最大件数です。"""
         validate_period(year, month)
         return stats.quality(inventory, year, month, limit)
 

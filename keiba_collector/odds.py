@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .ids import JRA
+from .snapshots import batch_file
 from .storage import MARKETS, SCHEMA, partition, write_table
 
 logger = logging.getLogger(__name__)
@@ -113,14 +114,15 @@ def save_history(root, observations, *, prefer_newer=False):
         ):
             updates[rid, stamp] = row
     for path, updates in days.items():
-        rows = read_history(path)
-        for key, row in updates.items():
-            if prefer_newer and key in rows:
-                previous = rows[key]["collected_at"][0].as_py()
-                if previous and previous >= row["collected_at"][0].as_py():
-                    continue
-            rows[key] = row
-        write_table(path, pa.concat_tables([rows[key] for key in sorted(rows)]))
+        with batch_file(root, path) as target:
+            rows = read_history(target)
+            for key, row in updates.items():
+                if prefer_newer and key in rows:
+                    previous = rows[key]["collected_at"][0].as_py()
+                    if previous and previous >= row["collected_at"][0].as_py():
+                        continue
+                rows[key] = row
+            write_table(target, pa.concat_tables([rows[key] for key in sorted(rows)]))
         logger.info("Saved %s snapshots=%d updated=%d", path, len(rows), len(updates))
 
 

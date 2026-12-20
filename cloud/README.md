@@ -30,6 +30,14 @@ export PROJECT_ID="$(gcloud config get-value project)"
 
 [一覧](../README.md#ジョブ一覧) の5つの Job と認証必須の Service `keiba-collector-api` を更新します。Job だけの更新は `JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"` で行えます。バケット `gs://$PROJECT_ID-keiba-collector` を [Cloud Storage FUSE](https://cloud.google.com/run/docs/configuring/jobs/cloud-storage-volume-mounts) で /data にマウントします。Job は書き込み可能、Service は読み取り専用です。
 
+### 同時更新の扱い
+
+`deploy.sh` は `history`・`weekly`・`entry`・`odds` に `BATCH_BUCKET`、`live` に `LIVE_BUCKET` を設定します。それぞれマウント先と同じバケットを指定します。ローカルで作業する場合はこれらの環境変数を設定しないでください。
+
+- 更新対象のファイルを一時領域に読み出し、その世代が変わっていない場合だけ書き戻します。新規作成は対象がまだ存在しない場合だけ成功します。一度に処理するファイルのサイズに応じて一時領域が必要です。
+- `live` は競合時に読み直して再試行し、反映できない場合は一時記録を残します。それ以外のジョブでは競合したファイルを上書きせず異常終了します。`Concurrent update` のファイル名とジョブの終了を確認し、競合相手が終了した後で再実行してください。
+- ファイル単位で反映します。競合前に保存した他のファイルは残ります。意図的な同時実行や `live` の二重起動は避けてください。
+
 ### 参照APIの集計
 
 `deploy.sh` は参照APIのみに `STATS_BUCKET=$PROJECT_ID-keiba-collector` を設定します。集計と容量確認は既存の読み取り権限で Cloud Storage の一覧を取得します。レース検索は従来の読み取り専用マウントを使うため、両方に同じバケットを指定してください。ローカルでは変数を未設定にするとデータディレクトリを使います。

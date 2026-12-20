@@ -10,6 +10,9 @@ import keibascraper as ks
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .ids import CANCELLED
+from .snapshots import batch_file
+
 
 def arrow_type(t):
     """Resolve KeibaScraper 4.0 record types even for all-null columns."""
@@ -88,6 +91,10 @@ def collection_metadata(file: pq.ParquetFile) -> dict:
     if not compatible(file.schema_arrow):
         raise ValueError("Unexpected results schema")
     info = json.loads(file.metadata.metadata[b"collection"])
+    # Older months recorded subsequently verified cancellations as failures.
+    unresolved = set(info["missing"]) | set(info.get("cancelled", []))
+    info["missing"] = sorted(unresolved - CANCELLED)
+    info["cancelled"] = sorted(unresolved & CANCELLED)
     # Files written before 4.0.5 only contain JRA IDs.
     info["races"] = file.metadata.num_rows
     info.setdefault("synthetic_races", 0)
@@ -108,7 +115,11 @@ def publish(path: Path, rows: list[pa.Table], info: dict):
 
 
 def replace_horses(root, profiles):
-    path = root / "horses" / "data.parquet"
+    with batch_file(root, root / "horses" / "data.parquet") as path:
+        _replace_horses(path, profiles)
+
+
+def _replace_horses(path, profiles):
     previous = []
     if path.exists():
         with pq.ParquetFile(path) as file:

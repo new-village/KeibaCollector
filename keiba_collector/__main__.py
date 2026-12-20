@@ -42,7 +42,10 @@ def main():
         help="Collect the previous calendar month in Japan",
     )
     history.add_argument(
-        "month", metavar="MM", nargs="?", type=numeric("0[1-9]|1[0-2]", "01-12")
+        "month",
+        metavar="MM",
+        nargs="?",
+        type=numeric("0?[1-9]|1[0-2]", "1-12 or 01-12"),
     )
     history.add_argument(
         "--quick-load",

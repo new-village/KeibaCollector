@@ -11,7 +11,6 @@ from functools import partial
 from itertools import groupby
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
@@ -22,12 +21,12 @@ from google.cloud.storage.retry import DEFAULT_RETRY
 from .ids import JRA
 from .jobs import save_races
 from .odds import HISTORY, JST, daily_quote, history_path, save_history
+from .snapshots import WRITE_RETRY, edit_object
 from .storage import SCHEMA, partition
 
 logger = logging.getLogger(__name__)
 PREFIX = "_live/pending/v1/"
 FAST_RETRY = DEFAULT_RETRY.with_timeout(6)
-WRITE_RETRY = DEFAULT_RETRY.with_timeout(30)
 
 
 def encode(table):
@@ -117,27 +116,8 @@ class Store:
             merge(self.root)
             return
         key = path.relative_to(self.root).as_posix()
-        with TemporaryDirectory() as directory:
-            work = Path(directory)
-            local = work / key
-            local.parent.mkdir(parents=True, exist_ok=True)
-            current = self.bucket.get_blob(key, timeout=15, retry=WRITE_RETRY)
-            generation = 0
-            if current is not None:
-                generation = current.generation
-                current.download_to_filename(
-                    str(local),
-                    if_generation_match=generation,
-                    timeout=30,
-                    retry=WRITE_RETRY,
-                )
+        with edit_object(self.bucket, key) as work:
             merge(work)
-            self.bucket.blob(key).upload_from_filename(
-                str(local),
-                if_generation_match=generation,
-                timeout=30,
-                retry=WRITE_RETRY,
-            )
 
 
 def publish_batch(store, names, *, replay):

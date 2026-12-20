@@ -7,7 +7,7 @@ from datetime import date, datetime
 import pyarrow.parquet as pq
 from pydantic import BaseModel
 
-from .ids import is_synthetic
+from .ids import CANCELLED, is_synthetic
 from .odds import JST
 from .storage import collection_metadata
 
@@ -22,6 +22,10 @@ class Counts(BaseModel):
     payouts: int
     odds: int
     odds_races: int
+    advance_odds_races: int
+    intraday_odds_races: int
+    intraday_odds: int
+    final_odds_races: int
     earliest_race_date: date | None
     latest_result_date: date | None
     latest_entry_date: date | None
@@ -56,8 +60,17 @@ class Coverage(BaseModel):
     missing_ids: list[str]
 
 
+class RaceIds(BaseModel):
+    count: int
+    ids: list[str]
+
+
 class Quality(BaseModel):
     results: Coverage
+    cancelled: RaceIds
+    result_failures: RaceIds
+    pending_results: RaceIds
+    final_odds: Coverage
     odds: Coverage
     horses: Coverage
     runners_without_horse_id: int
@@ -84,6 +97,10 @@ class Totals:
     duplicate_runners: int = 0
     snapshots: int = 0
     odds_ids: set[str] = field(default_factory=set)
+    advance_ids: set[str] = field(default_factory=set)
+    intraday_ids: set[str] = field(default_factory=set)
+    intraday_snapshots: int = 0
+    final_ids: set[str] = field(default_factory=set)
     latest_odds_at: datetime | None = None
     latest_entry_date: date | None = None
     closed: bool = False
@@ -91,6 +108,7 @@ class Totals:
     duplicate_odds: int = 0
     race_ids: set[str] = field(default_factory=set)
     results: set[str] = field(default_factory=set)
+    cancelled: set[str] = field(default_factory=set)
     missing_results: set[str] = field(default_factory=set)
     missing_odds: set[str] = field(default_factory=set)
     horse_ids: set[str] = field(default_factory=set)
@@ -104,6 +122,10 @@ class Totals:
         self.duplicate_runners += other.duplicate_runners
         self.snapshots += other.snapshots
         self.odds_ids.update(other.odds_ids)
+        self.advance_ids.update(other.advance_ids)
+        self.intraday_ids.update(other.intraday_ids)
+        self.intraday_snapshots += other.intraday_snapshots
+        self.final_ids.update(other.final_ids)
         if other.latest_odds_at and (
             not self.latest_odds_at or other.latest_odds_at > self.latest_odds_at
         ):
@@ -116,6 +138,7 @@ class Totals:
         self.duplicate_odds += other.duplicate_odds
         self.race_ids.update(other.race_ids)
         self.results.update(other.results)
+        self.cancelled.update(other.cancelled)
         self.missing_results.update(other.missing_results)
         self.missing_odds.update(other.missing_odds)
         self.horse_ids.update(other.horse_ids)
@@ -131,6 +154,10 @@ class Totals:
             payouts=self.payouts,
             odds=self.snapshots,
             odds_races=len(self.odds_ids),
+            advance_odds_races=len(self.advance_ids),
+            intraday_odds_races=len(self.intraday_ids),
+            intraday_odds=self.intraday_snapshots,
+            final_odds_races=len(self.final_ids),
             earliest_race_date=date.fromisoformat(min(self.race_ids)[:8])
             if self.race_ids
             else None,
@@ -158,6 +185,8 @@ def result_days(path):
             ],
             use_threads=False,
         )
+    for rid in info["cancelled"]:
+        days[rid[:8]].cancelled.add(rid)
     for rid in info["missing"]:
         days[rid[:8]].missing_results.add(rid)
 
@@ -211,6 +240,20 @@ def odds_days(path):
         day = days[rid[:8]]
         day.snapshots += 1
         day.odds_ids.add(rid)
+        if stamp == "0000":
+            day.advance_ids.add(rid)
+        elif stamp == "9999":
+            day.final_ids.add(rid)
+        elif (
+            stamp
+            and len(stamp) == 4
+            and stamp.isascii()
+            and stamp.isdigit()
+            and stamp[:2] < "24"
+            and stamp[2:] < "60"
+        ):
+            day.intraday_ids.add(rid)
+            day.intraday_snapshots += 1
         if collected and (not day.latest_odds_at or collected > day.latest_odds_at):
             day.latest_odds_at = collected.astimezone(JST)
         if (rid, stamp) in seen:
@@ -265,9 +308,18 @@ def quality(inventory, year, month, limit):
     # Do not flag today's cards or future races as failed results.
     today = datetime.now(JST).strftime("%Y%m%d")
     past = {rid for rid in totals.race_ids if rid[:8] < today and not is_synthetic(rid)}
-    expected = past | totals.results | totals.missing_results
+    cancelled = (totals.cancelled | (past & CANCELLED)) - totals.results
+    expected = (past | totals.results | totals.missing_results) - cancelled
+    missing = expected - totals.results
+    # A pending card/history can also have a recorded history request failure.
+    failed = missing & totals.missing_results
+    pending = missing - failed
     return Quality(
-        results=coverage(expected, expected - totals.results, limit),
+        results=coverage(expected, missing, limit),
+        cancelled=RaceIds(count=len(cancelled), ids=sorted(cancelled)[:limit]),
+        result_failures=RaceIds(count=len(failed), ids=sorted(failed)[:limit]),
+        pending_results=RaceIds(count=len(pending), ids=sorted(pending)[:limit]),
+        final_odds=coverage(totals.results, totals.results - totals.final_ids, limit),
         odds=coverage(totals.results, totals.missing_odds, limit),
         horses=coverage(totals.horse_ids, totals.horse_ids - registered, limit),
         runners_without_horse_id=totals.no_horse_id,

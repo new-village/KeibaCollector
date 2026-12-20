@@ -19,6 +19,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r requirements-dev.txt && pip check
+      - run: ruff check . && ruff format --check .
       - run: python -m pytest -q
 
   publish:

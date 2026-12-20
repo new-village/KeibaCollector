@@ -152,7 +152,7 @@ def create_gateway(base: str, backend: str, key: bytes):
         year: int | None = None,
         month: int | None = None,
     ):
-        """全体・年別・月別・日別の収集件数と鮮度。odds は保存時点数、odds_races は1時点以上あるレース数。年別は引数なし、月別は年で絞り込み可。"""
+        """全体・年別・月別・日別の収集件数と鮮度。odds は保存時点数、odds_races は対象レース数。前日・当日時系列・確定別のレース数も返します。年別は引数なし、月別は年で絞り込み可。"""
         if period == "yearly" and (year is not None or month is not None):
             raise ValueError("Use total with year to select a single year")
         if period == "monthly" and month is not None:
@@ -165,7 +165,7 @@ def create_gateway(base: str, backend: str, key: bytes):
 
     @mcp.tool(annotations=READ_ONLY)
     def quality(year: int | None = None, month: int | None = None, limit: int = 100):
-        """結果・オッズ・馬の取得率、欠損 ID、重複件数を取得します。結果・オッズの分母はJRAのみです。"""
+        """結果・オッズ・馬の取得率、欠損 ID、重複件数を取得します。result_failures は月別の取得失敗記録、pending_results はその他の結果待ち。odds は月別、final_odds は日別の確定分です。"""
         return query("/quality", year=year, month=month, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY)

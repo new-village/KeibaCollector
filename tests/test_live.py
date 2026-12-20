@@ -92,7 +92,8 @@ class Day:
         return [t for k, r, t in self.calls if k == "odds" and r == rid]
 
 
-def test_full_day_three_tracks_36_races(tmp_path):
+def test_full_day_three_tracks_36_races(tmp_path, caplog):
+    caplog.set_level("INFO", logger=live.__name__)
     # All three venues deliberately start together. Allow for the shared
     # client's normal request spacing instead of assuming simultaneous I/O.
     posts = {
@@ -114,6 +115,10 @@ def test_full_day_three_tracks_36_races(tmp_path):
     quotes = read_history(history_path(tmp_path, RID))
     # Two post observations and the final price share the same JRA stamp.
     assert len(day.odds_at) == 540
+    assert (
+        "odds_due=540 odds_received=540 distinct_keys=540 missed=0 late=0 collisions=0"
+        in caplog.text
+    )
     assert len(entries) == 36 and len(quotes) == 540
     assert summary(partition(tmp_path, 2026, 12))["pending_results"] == []
     assert len([k for k, r, t in day.calls if k == "result"]) == 36
@@ -213,7 +218,7 @@ def test_reschedule_only_affected_race(tmp_path):
     ].as_py() == time(10, 5)
 
 
-def test_cancelled_postponed_and_missing(tmp_path):
+def test_cancelled_postponed_and_missing(tmp_path, caplog):
     day = Day(
         {
             RID: time(10),
@@ -228,6 +233,7 @@ def test_cancelled_postponed_and_missing(tmp_path):
     )
     day.posts[OTHER] = lambda now: time(10, 30) if now < at("09:40") else time(17, 5)
     day.run(tmp_path)
+    assert "skipped=['" + RID + "'" in caplog.text
     assert day.quotes() == ["09:00", "09:30"]
     assert day.quotes(OTHER) == ["09:30"]
     assert Counter(r for kind, r, _ in day.calls if kind == "odds") == {
@@ -598,3 +604,53 @@ def test_post_observation_cut_off_at_1700(tmp_path):
     day.run(tmp_path)
     assert day.odds_at == [(RID, at("16:59:30"))]
     assert list(read_history(history_path(tmp_path, RID))) == [(RID, "1659")]
+
+
+def test_summary_distinguishes_missing_unconfirmed_and_colliding_quotes(
+    tmp_path, caplog
+):
+    day = Day({RID: time(10)}, "09:58")
+    day.post_quote_times[RID] = time(9, 59)
+    day.exceptions["result", RID, "10:20"] = ks.DataNotFoundError(
+        "result", RID, "unavailable"
+    )
+    day.exceptions["odds", RID, "10:01"] = ks.DataNotFoundError(
+        "odds", RID, "unavailable"
+    )
+    load = day.load
+
+    def slow(kind, rid):
+        data = load(kind, rid)
+        if kind == "odds" and day.current == at("09:58:30"):
+            day.sleep(31)
+        return data
+
+    day.load = slow
+    day.run(tmp_path)
+    summary_line = next(m for m in caplog.messages if m.startswith("Live summary"))
+    assert (
+        "odds_due=5 odds_received=4 distinct_keys=3 missed=1 late=1 collisions=1"
+        in summary_line
+    )
+    assert f"missing_results=['{RID}'] missing_finals=['{RID}']" in summary_line
+    rows = read_history(history_path(tmp_path, RID))
+    assert rows[RID, "0959"]["collected_at"][0].as_py() == at("09:59:30")
+
+
+def test_time_limited_observation_precedes_delayed_settlement(tmp_path):
+    day = Day({RID: time(9, 40), OTHER: time(10)}, "09:59:50")
+    load = day.load
+
+    def staggered(kind, rid):
+        # Both calls are due after the second venue's discovery finishes at :30.
+        day.step = 5 if not day.calls else 35 if len(day.calls) == 1 else 20
+        return load(kind, rid)
+
+    day.load = staggered
+    day.run(tmp_path)
+    assert day.calls[2:5] == [
+        ("odds", OTHER, "10:00"),
+        ("result", RID, "10:00"),
+        ("odds", RID, "10:01"),
+    ]
+    assert (OTHER, "1000") in read_history(history_path(tmp_path, OTHER))

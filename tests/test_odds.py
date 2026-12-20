@@ -236,6 +236,8 @@ def test_history_unconfirmed_quote_keeps_retry_open(tmp_path, client):
         ),
         prices(time(9, 39)),
     ]
-    collect_month(client, tmp_path, 2025, 6, date(2025, 7, 1), CollectionFailures())
+    failures = CollectionFailures()
+    collect_month(client, tmp_path, 2025, 6, date(2025, 7, 1), failures)
+    assert failures.items[0][:3] == ("odds", RID, "DataNotFoundError")
     assert summary(partition(tmp_path, 2025, 6))["missing_odds"] == [RID]
     assert not history_path(tmp_path, RID).exists()

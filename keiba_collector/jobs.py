@@ -9,9 +9,10 @@ import keibascraper as ks
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .ids import JRA, is_synthetic
+from .ids import CANCELLED, JRA, is_synthetic
 from .merge import apply_race, with_column
 from .odds import daily_quote, fetch_odds, ingest_odds, save_history
+from .snapshots import batch_file
 from .storage import MARKETS, partition, publish, read_rows, replace_horses, summary
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ def save_month(path, rows, info, pending):
     info.pop("races", None)
     publish(path, ordered, info)
     logger.info(
-        "Saved %s races=%d runners=%d pending=%d missing=%d missing_odds=%d",
+        "Prepared %s races=%d runners=%d pending=%d missing=%d missing_odds=%d",
         path,
         len(rows),
         info["runners"],
@@ -147,59 +148,61 @@ def save_races(root, months, *, protect_results=False, post_odds=None):
     """Apply already fetched records without a second request to JRA."""
     for ym, records in months.items():
         year, month = int(ym[:4]), int(ym[4:])
-        path = partition(root, year, month)
-        info = {
-            "year": year,
-            "month": month,
-            "closed": False,
-            "missing": [],
-            "before": None,
-        }
-        rows = {}
-        if path.exists():
-            info = summary(path)
-        pending = set(info.get("pending_results", []))
-        if path.exists():
-            if protect_results:
-                # Read only the key column before loading a month of nested odds.
-                with pq.ParquetFile(path) as file:
-                    complete = {
-                        rid
-                        for rid in file.read(columns=["race_id"])["race_id"].to_pylist()
-                        if not is_synthetic(rid)
-                    } - pending
-                records = [
-                    (source, race, runners)
-                    for source, race, runners in records
-                    if race["race_id"] not in complete
-                ]
-                if not records:
-                    continue
-            rows = read_rows(path)
-        for source, race, runners in records:
-            rid = race["race_id"]
-            if rid not in rows and not is_synthetic(rid):
-                info["closed"] = False
-            apply_race(rows, source, race, runners)
-            if source == "result":
-                # Only the post-time key represents final prices in KeibaScraper.
-                # Keep other quotes in the daily file so the monthly job can retry.
-                if post_odds and rid in post_odds:
-                    snapshot = post_odds[rid]
-                    post = race.get("race_time")
-                    if post and snapshot["source_time"][0].as_py() == post.strftime(
-                        "%H%M"
-                    ):
-                        rows[rid] = with_odds(rows[rid], snapshot)
-                    else:
-                        logger.warning("No confirmed post-time odds for %s", rid)
-                pending.discard(rid)
-                if rid in info["missing"]:
-                    info["missing"].remove(rid)
-            elif not is_synthetic(rid):
-                # The replacement is no longer a complete result.
-                pending.add(rid)
-        save_month(path, rows, info, pending)
+        with batch_file(root, partition(root, year, month)) as path:
+            _save_partition(path, year, month, records, protect_results, post_odds)
+
+
+def _save_partition(path, year, month, records, protect_results, post_odds):
+    info = {
+        "year": year,
+        "month": month,
+        "closed": False,
+        "missing": [],
+        "before": None,
+    }
+    rows = {}
+    if path.exists():
+        info = summary(path)
+    pending = set(info.get("pending_results", []))
+    if path.exists():
+        if protect_results:
+            # Read only the key column before loading a month of nested odds.
+            with pq.ParquetFile(path) as file:
+                complete = {
+                    rid
+                    for rid in file.read(columns=["race_id"])["race_id"].to_pylist()
+                    if not is_synthetic(rid)
+                } - pending
+            records = [
+                (source, race, runners)
+                for source, race, runners in records
+                if race["race_id"] not in complete
+            ]
+            if not records:
+                return
+        rows = read_rows(path)
+    for source, race, runners in records:
+        rid = race["race_id"]
+        if rid not in rows and not is_synthetic(rid):
+            info["closed"] = False
+        apply_race(rows, source, race, runners)
+        if source == "result":
+            # Only the post-time key represents final prices in KeibaScraper.
+            # Keep other quotes in the daily file so the monthly job can retry.
+            if post_odds and rid in post_odds:
+                snapshot = post_odds[rid]
+                post = race.get("race_time")
+                if post and snapshot["source_time"][0].as_py() == post.strftime("%H%M"):
+                    rows[rid] = with_odds(rows[rid], snapshot)
+                else:
+                    logger.warning("No confirmed post-time odds for %s", rid)
+            pending.discard(rid)
+            if rid in info["missing"]:
+                info["missing"].remove(rid)
+        elif not is_synthetic(rid):
+            # The replacement is no longer a complete result.
+            pending.add(rid)
+    save_month(path, rows, info, pending)
 
 
 def fetch_horses(root, client, ids, *, failures=None):
@@ -218,7 +221,11 @@ def collect_month(
     cutoff: date,
     failures: CollectionFailures,
 ):
-    path = partition(root, year, month)
+    with batch_file(root, partition(root, year, month)) as path:
+        return _collect_month(client, root, path, year, month, cutoff, failures)
+
+
+def _collect_month(client, root, path, year, month, cutoff, failures):
     final_month = (year, month) < (cutoff.year, cutoff.month)
     rows = {}
     pending = set()
@@ -227,7 +234,7 @@ def collect_month(
         pending = set(info.get("pending_results", []))
         if (
             info["closed"]
-            and not pending
+            and not (pending - CANCELLED)
             and not info["missing"]
             and not info["missing_odds"]
         ):
@@ -236,7 +243,10 @@ def collect_month(
                 # A historical start alone must not expand the requested JRA cohort.
                 table = file.read(columns=["race_id", "runners.list.element.horse_id"])
                 runners = table.filter(
-                    [not is_synthetic(r) for r in table["race_id"].to_pylist()]
+                    [
+                        not is_synthetic(r) and r not in pending
+                        for r in table["race_id"].to_pylist()
+                    ]
                 )["runners"]
                 return {
                     hid
@@ -253,9 +263,21 @@ def collect_month(
         return set()
     if any(not JRA.fullmatch(r) or not r.startswith(f"{year}{month:02}") for r in ids):
         raise ValueError(f"Invalid race list for {year}-{month:02}")
-    ids = [r for r in ids if r[:8] < cutoff.strftime("%Y%m%d")]
-    if any(not is_synthetic(rid) for rid in rows.keys() - pending - set(ids)):
+    before = cutoff.strftime("%Y%m%d")
+    ids = [r for r in ids if r[:8] < before]
+    # Live may already have published today's results in this same month.
+    completed = {
+        rid
+        for rid in rows.keys() - pending
+        if rid[:8] < before and not is_synthetic(rid)
+    }
+    if completed - set(ids):
         raise ValueError(f"Calendar lost previously saved races: {path}")
+
+    cancelled = (set(ids) & CANCELLED) - completed
+    if cancelled:
+        logger.info("Skipping confirmed cancellations: %s", sorted(cancelled))
+        ids = [rid for rid in ids if rid not in cancelled]
 
     observations = []
     missing = []
@@ -281,18 +303,25 @@ def collect_month(
             failures.record("odds", rid, exc)
             continue
         if snapshot is None:
+            failures.record(
+                "odds", rid, ks.DataNotFoundError("odds", rid, "No timestamped odds")
+            )
             continue
         post = rows[rid]["race_time"][0].as_py()
         stamp = snapshot["source_time"][0].as_py()
         if stamp == "0000" or (post and stamp != post.strftime("%H%M")):
-            logger.warning("No confirmed post-time odds for %s", rid)
+            failures.record(
+                "odds",
+                rid,
+                ks.DataNotFoundError("odds", rid, "No confirmed post-time odds"),
+            )
             continue
         observations.append(daily_quote(snapshot, final=True))
         rows[rid] = with_odds(rows[rid], snapshot)
         if index % 50 == 0:
             logger.info("Collected %d/%d", index, len(ids))
 
-    if not ids and final_month:
+    if not ids and final_month and not cancelled:
         raise ValueError(f"No results for {year}-{month:02}")
     if len(missing) == len(ids):
         # No successful results to publish. Leave any existing file intact.
@@ -302,6 +331,7 @@ def collect_month(
         "month": month,
         "closed": final_month,
         "missing": missing,
+        "cancelled": sorted(cancelled),
         "before": cutoff.isoformat(),
     }
     save_history(root, observations)

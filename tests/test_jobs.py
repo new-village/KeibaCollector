@@ -113,7 +113,9 @@ def test_history_preserves_complete_and_adds_other_starts(
         ["history", "2025", "06", "--previous-month"],
         ["history", "--previous-month", "06"],
         ["history", "25"],
-        ["history", "2025", "6"],
+        ["history", "2025", "0"],
+        ["history", "2025", "00"],
+        ["history", "2025", "009"],
         ["history", "2025", "13"],
         ["weekly", RID],
         ["weekly", "--quick-load"],
@@ -137,6 +139,7 @@ def test_invalid_cli(monkeypatch, client, args):
         (date(2024, 3, 2), ["--previous-month"], (2024, 2)),
         (date(2026, 12, 2), ["--previous-month"], (2026, 11)),
         (date(2026, 12, 2), ["2025"], (2025, None)),
+        (date(2026, 12, 2), ["2026", "9"], (2026, 9)),
         (date(2026, 12, 2), ["2025", "06"], (2025, 6)),
     ],
 )
