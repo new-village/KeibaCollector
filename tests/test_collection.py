@@ -29,6 +29,16 @@ class Fake:
         self.events.append((kind, rid))
         if kind == "horse":
             return {"horse_id": rid}, []
+        if kind == "votes":
+            vote = {
+                "race_id": rid,
+                "numbers": (1,),
+                "votes": 2,
+                "total_votes": 2,
+                "amount_yen": 200,
+                "refunded": False,
+            }
+            return dict(race_id=rid, **{m: [vote] for m in get_args(ks.BetType)})
         if kind == "odds":
             if getattr(self, "no_odds", False):
                 raise ks.DataNotFoundError("odds", rid, "unavailable")

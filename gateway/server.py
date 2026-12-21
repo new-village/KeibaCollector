@@ -26,6 +26,8 @@ REST_PATHS = (
     "/stats/monthly",
     "/stats/daily",
     "/stats/storage",
+    "/stats/votes",
+    "/votes/{race_id}",
     "/quality",
     "/schema",
     "/races",
@@ -98,7 +100,8 @@ def create_gateway(base: str, backend: str, key: bytes):
         params = {
             k: v
             for k, v in request.query_params.items()
-            if k in {"date", "year", "month", "limit"}
+            if k
+            in {"date", "year", "month", "limit", "bet_type", "offset", "winners_only"}
         }
         return await to_thread.run_sync(proxy, path, params)
 
@@ -147,12 +150,39 @@ def create_gateway(base: str, backend: str, key: bytes):
         return query("/races/" + race_id)
 
     @mcp.tool(annotations=READ_ONLY)
+    def vote_statistics(year: int | None = None, month: int | None = None):
+        """JRAの券種別発売票数、発売金額、返還票数、買い目数。全期間・年・年月で集計します。"""
+        return query("/stats/votes", year=year, month=month)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def votes(
+        race_id: str,
+        bet_type: Literal[
+            "win", "place", "bracket", "quinella", "wide", "exacta", "trio", "trifecta"
+        ]
+        | None = None,
+        winners_only: bool = False,
+        offset: int = 0,
+        limit: int = 50,
+    ):
+        """レースの確定発売票数と買い目別の人気・得票率・的中・返還。limit=0 は集計のみ。次ページには next_offset を使います。"""
+        if not re.fullmatch(r"[0-9]{16}", race_id):
+            raise ValueError("Expected a JRA race ID")
+        return query(
+            "/votes/" + race_id,
+            bet_type=bet_type,
+            winners_only=winners_only,
+            offset=offset,
+            limit=limit,
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
     def statistics(
         period: Literal["total", "yearly", "monthly", "daily"] = "total",
         year: int | None = None,
         month: int | None = None,
     ):
-        """全体・年別・月別・日別の収集件数と鮮度。odds は保存時点数、odds_races は対象レース数。前日・当日時系列・確定別のレース数も返します。年別は引数なし、月別は年で絞り込み可。"""
+        """全体・年別・月別・日別の収集件数と鮮度。odds は保存時点数、odds_races は対象レース数。前日・当日時系列・確定別と発売票数も返します。年別は引数なし、月別は年で絞り込み可。"""
         if period == "yearly" and (year is not None or month is not None):
             raise ValueError("Use total with year to select a single year")
         if period == "monthly" and month is not None:
@@ -165,7 +195,7 @@ def create_gateway(base: str, backend: str, key: bytes):
 
     @mcp.tool(annotations=READ_ONLY)
     def quality(year: int | None = None, month: int | None = None, limit: int = 100):
-        """結果・オッズ・馬の取得率、欠損 ID、重複件数を取得します。result_failures は月別の取得失敗記録、pending_results はその他の結果待ち。odds は月別、final_odds は日別の確定分です。"""
+        """結果・オッズ・馬の取得率、欠損 ID、重複件数を取得します。votes は昨日まで60日間の結果取得済みレースが対象。result_failures は月別の取得失敗記録、pending_results はその他の結果待ち。odds は月別、final_odds は日別の確定分です。"""
         return query("/quality", year=year, month=month, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY)

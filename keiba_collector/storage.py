@@ -15,7 +15,7 @@ from .snapshots import batch_file
 
 
 def arrow_type(t):
-    """Resolve KeibaScraper 4.0 record types even for all-null columns."""
+    """Resolve KeibaScraper v4 record types even for all-null columns."""
     args = get_args(t)
     if type(None) in args:
         (value,) = (arg for arg in args if arg is not type(None))
@@ -29,6 +29,7 @@ def arrow_type(t):
     return {
         str: pa.string(),
         int: pa.int64(),
+        bool: pa.bool_(),
         float: pa.float64(),
         date: pa.date32(),
         time: pa.time64("us"),
@@ -52,30 +53,47 @@ HORSE_SCHEMA = pa.schema(list(arrow_type(ks.Horse)))
 
 
 def compatible(schema):
-    # 4.0.0 had three additional nullable strings in Runner.
+    """Accept only the known v4 layouts, including pre-4.1 race cards."""
     if schema.equals(SCHEMA):
         return True
-    if schema.names != SCHEMA.names:
+    expected = SCHEMA
+    if "incidents" not in schema.names:
+        expected = expected.remove(expected.get_field_index("incidents"))
+    if schema.names != expected.names:
         return False
     old = schema.field("runners").type
     if not pa.types.is_list(old) or not pa.types.is_struct(old.value_type):
         return False
+    # 4.0.0 additionally stored these profile fields in Runner.
     removed = {"owner", "breeder", "opponent_name"}
-    if not removed.issubset(f.name for f in old.value_type if f.type == pa.string()):
-        return False
-    fields = [f for f in old.value_type if f.name not in removed]
-    updated = schema.set(
-        schema.get_field_index("runners"),
-        pa.field("runners", pa.list_(pa.struct(fields))),
-    )
-    return updated.equals(SCHEMA)
+    fields = list(old.value_type)
+    if removed.issubset(f.name for f in fields if f.type == pa.string()):
+        fields = [f for f in fields if f.name not in removed]
+    target = list(SCHEMA.field("runners").type.value_type)
+    if "incidents" not in schema.names:
+        target = [f for f in target if f.name not in {"training_center", "blinkers"}]
+    return fields == target and schema.set(
+        schema.get_field_index("runners"), SCHEMA.field("runners")
+    ).equals(expected)
+
+
+def normalize_results(table):
+    """Fill newly introduced fields with typed nulls, never default blinkers to False."""
+    if not compatible(table.schema):
+        raise ValueError("Unexpected results schema")
+    if "incidents" not in table.column_names:
+        field = SCHEMA.field("incidents")
+        table = table.add_column(
+            SCHEMA.get_field_index("incidents"), field, pa.nulls(len(table), field.type)
+        )
+    return table.cast(SCHEMA)
 
 
 def read_rows(path: Path):
     with pq.ParquetFile(path) as file:
         if not compatible(file.schema_arrow):
             raise ValueError(f"Unexpected schema: {path}")
-        saved = file.read(use_threads=False).cast(SCHEMA)
+        saved = normalize_results(file.read(use_threads=False))
     ids = saved["race_id"].to_pylist()
     if not all(ids) or len(set(ids)) != len(ids):
         raise ValueError(f"Missing or duplicate race ID: {path}")

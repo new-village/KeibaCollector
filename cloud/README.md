@@ -98,7 +98,7 @@ curl -fsS -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/h
 `keiba-collector-gateway` は読み取り専用の REST と MCP（Streamable HTTP）を提供します。Muse のカスタムコネクターにはゲートウェイの URL に `/mcp` を付けて設定し、キーは認証情報の専用入力欄に保存します。通常のチャット、URL、ソースコードには入れないでください。
 
 - `X-API-Key: <キー>` を指定します。Bearer 形式のみ対応のクライアントでは `Authorization: Bearer <キー>` を使えます。どちらか片方だけを送ってください。
-- MCP のツールは `statistics`、`list_races`、`race_detail`、`quality`、`storage`、`schema` です。同じホストの [REST API](../README.md#参照api) と `/openapi.json` にもキーが必要です。
+- MCP のツールは `statistics`、`vote_statistics`、`votes`、`list_races`、`race_detail`、`quality`、`storage`、`schema` です。同じホストの [REST API](../README.md#参照api) と `/openapi.json` にもキーが必要です。
 - ゲートウェイはリクエストごとにキーを検証します。内部 API は引き続き IAM 認証を必須とし、ゲートウェイのサービスアカウントで GET のみを送ります。クライアントのキーは転送しません。
 
 ### 構築とキーの交換

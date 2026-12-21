@@ -14,6 +14,7 @@ from .merge import apply_race, with_column
 from .odds import daily_quote, fetch_odds, ingest_odds, save_history
 from .snapshots import batch_file
 from .storage import MARKETS, partition, publish, read_rows, replace_horses, summary
+from .votes import collect_votes
 
 logger = logging.getLogger(__name__)
 
@@ -345,7 +346,12 @@ def _collect_month(client, root, path, year, month, cutoff, failures):
 
 
 def history(
-    root: Path, year: int, month: int | None = None, *, quick_load: bool = False
+    root: Path,
+    year: int,
+    month: int | None = None,
+    *,
+    quick_load: bool = False,
+    votes_only: bool = False,
 ):
     cutoff = today()
     if (year, month or 1) > (cutoff.year, cutoff.month):
@@ -360,9 +366,13 @@ def history(
         with ks.Client() as client:
             horse_ids = set()
             for target in months:
-                horse_ids.update(
-                    collect_month(client, root, year, target, cutoff, failures)
-                )
+                if not votes_only:
+                    horse_ids.update(
+                        collect_month(client, root, year, target, cutoff, failures)
+                    )
+                collect_votes(client, root, year, target, cutoff, failures)
+            if votes_only:
+                return
             if quick_load:
                 total = len(horse_ids)
                 # Runner IDs alone do not mean the horse request ever succeeded.

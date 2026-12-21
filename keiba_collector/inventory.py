@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 PUBLISHED = re.compile(
     r"results/year=\d{4}/month=\d{2}/results\.parquet"
     r"|odds/year=\d{4}/month=\d{2}/day=\d{2}/odds\.parquet"
+    r"|votes/year=\d{4}/month=\d{2}/day=\d{2}/votes\.parquet"
     r"|horses/data\.parquet"
 )
 RETRY = DEFAULT_RETRY.with_timeout(10)
@@ -78,6 +79,7 @@ class Inventory:
         for pattern in (
             "results/year=????/month=??/results.parquet",
             "odds/year=????/month=??/day=??/odds.parquet",
+            "votes/year=????/month=??/day=??/votes.parquet",
             "horses/data.parquet",
         ):
             for path in self.root.glob(pattern):
@@ -111,10 +113,13 @@ class Inventory:
         selected = [
             item
             for item in files.values()
-            if item.dataset == "horses"
-            or (
-                (year is None or f"/year={year}/" in item.name)
-                and (month is None or f"/month={month:02}/" in item.name)
+            if item.dataset in readers
+            and (
+                item.dataset == "horses"
+                or (
+                    (year is None or f"/year={year}/" in item.name)
+                    and (month is None or f"/month={month:02}/" in item.name)
+                )
             )
         ]
         changed = [

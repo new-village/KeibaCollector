@@ -61,6 +61,11 @@ def race_rows(root: Path, day: date, race_id: str | None = None):
         if not rid.startswith(prefix):
             continue
         row = table.slice(index, 1).to_pylist()[0]
+        if race_id:
+            row.setdefault("incidents", None)
+            for runner in row["runners"] or []:
+                runner.setdefault("training_center", None)
+                runner.setdefault("blinkers", None)
         row["race_date"] = row["race_date"] or day
         if row["race_time"] is not None:
             row["race_time"] = row["race_time"].strftime("%H:%M")

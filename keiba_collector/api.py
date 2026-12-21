@@ -4,10 +4,11 @@ from datetime import date
 from pathlib import Path
 from typing import Annotated
 
+import keibascraper as ks
 from fastapi import FastAPI, HTTPException, Query
 from fastapi import Path as PathParam
 
-from . import races, stats
+from . import races, stats, votes
 from .ids import READ_PATTERN
 from .inventory import Inventory
 from .odds import HISTORY
@@ -63,6 +64,32 @@ def create_app(root: Path, *, bucket=None) -> FastAPI:
         if detail is None:
             raise HTTPException(404, "Race not collected")
         return detail
+
+    @app.get("/votes/{race_id}", tags=["votes"])
+    def vote_detail(
+        race_id: Annotated[str, PathParam(pattern=r"^[0-9]{16}$")],
+        bet_type: ks.BetType | None = None,
+        winners_only: bool = False,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=0, le=500)] = 50,
+    ) -> votes.VoteDetail:
+        """確定発売票数。全券種の集計と買い目明細を返します。limit=0 は集計のみ。"""
+        try:
+            date.fromisoformat(race_id[:8])
+        except ValueError:
+            raise HTTPException(422, "Invalid race date") from None
+        detail = votes.detail(root, race_id, bet_type, winners_only, offset, limit)
+        if detail is None:
+            raise HTTPException(404, "Votes not collected")
+        return detail
+
+    @app.get("/stats/votes", tags=["votes"])
+    def vote_statistics(
+        year: Year | None = None, month: Month | None = None
+    ) -> dict[str, stats.VoteMarket]:
+        """券種別の発売レース数、買い目数、有効票数・金額と返還票数。"""
+        validate_period(year, month)
+        return stats.market_totals(inventory, year, month)
 
     @app.get("/stats", tags=["stats"])
     def totals(year: Year | None = None, month: Month | None = None) -> stats.Counts:
@@ -145,6 +172,11 @@ def create_app(root: Path, *, bucket=None) -> FastAPI:
                 "fields": fields(
                     SCHEMA.field(name) for name in ("race_id", "payouts", "refunds")
                 ),
+            },
+            "votes": {
+                "key": ["race_id", "bet_type"],
+                "ticket_key": ["race_id", "bet_type", "numbers"],
+                "fields": fields(votes.VOTES),
             },
             "odds": {"key": ["race_id", "source_time"], "fields": fields(HISTORY)},
             "horses": {"key": ["horse_id"], "fields": fields(HORSE_SCHEMA)},

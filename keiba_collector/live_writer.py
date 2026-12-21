@@ -22,7 +22,7 @@ from .ids import JRA
 from .jobs import save_races
 from .odds import HISTORY, JST, daily_quote, history_path, save_history
 from .snapshots import WRITE_RETRY, edit_object
-from .storage import SCHEMA, partition
+from .storage import SCHEMA, normalize_results, partition
 
 logger = logging.getLogger(__name__)
 PREFIX = "_live/pending/v1/"
@@ -129,6 +129,8 @@ def publish_batch(store, names, *, replay):
         kind = name.rsplit("-", 1)[1].removesuffix(".arrow")
         table = pa.ipc.open_file(pa.BufferReader(store.read(name))).read_all()
         schema = HISTORY if kind in ("odds", "post_odds") else SCHEMA
+        if kind in ("entry", "result"):
+            table = normalize_results(table)
         if table.num_rows != 1 or not schema.equals(table.schema):
             raise ValueError(f"Unexpected live record: {name}")
         rid = table["race_id"][0].as_py()

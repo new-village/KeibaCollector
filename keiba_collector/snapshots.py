@@ -59,6 +59,31 @@ def _bucket(name):
 
 
 @contextmanager
+def batch_reader(root, path):
+    """Project the just-published results by generation, bypassing stale FUSE entries."""
+    name = os.getenv("BATCH_BUCKET")
+    if not name:
+        yield path if path.is_file() else None
+        return
+    if root != Path(os.environ["DATA_DIR"]):
+        raise ValueError("BATCH_BUCKET requires the configured data directory")
+    blob = _bucket(name).get_blob(
+        path.relative_to(root).as_posix(), timeout=15, retry=WRITE_RETRY
+    )
+    if blob is None:
+        yield None
+        return
+    with blob.open(
+        "rb",
+        chunk_size=65536,
+        if_generation_match=blob.generation,
+        timeout=30,
+        retry=WRITE_RETRY,
+    ) as stream:
+        yield stream
+
+
+@contextmanager
 def batch_file(root, path):
     """Non-live jobs opt in at deployment. Live manages its own retry and journal."""
     name = os.getenv("BATCH_BUCKET")

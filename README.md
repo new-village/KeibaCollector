@@ -1,6 +1,6 @@
 # KeibaCollector
 
-KeibaCollector は、[KeibaScraper 4.0.7](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズ、競走馬のプロフィールと過去走を扱います。
+KeibaCollector は、[KeibaScraper 4.2.0](https://github.com/new-village/KeibaScraper) を使って JRA の競馬データを収集し、Parquet 形式で保存する**データ収集用のバッチ**です。出馬表、レース結果、払戻、全8券種のオッズと確定発売票数、競走馬のプロフィールと過去走を扱います。
 
 ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから5つの Cloud Run Job を実行し、Cloud Storage に保存します。統計・収集状況・レースを確認する[参照用 API](#参照api) は、別の Cloud Run Service `keiba-collector-api` で動作します。
 
@@ -8,7 +8,7 @@ KeibaCollector は、[KeibaScraper 4.0.7](https://github.com/new-village/KeibaSc
 
 | 処理 | Cloud Run Job | 引数 | 取得する API と順序 |
 |---|---|---|---|
-| 過去データ取得 | `keiba-collector-history` | `YYYY`、`YYYY,MM` または `--previous-month`。いずれも `--quick-load` を追加可能 | 各レースの `result` と `odds` を全対象月で処理した後に `horse` |
+| 過去データ取得 | `keiba-collector-history` | `YYYY`、`YYYY,MM` または `--previous-month`。いずれも `--quick-load` または `--votes-only` を追加可能 | 各月の `result`・`odds`・`votes` を処理した後に `horse` |
 | 今後1週間の出馬表取得 | `keiba-collector-weekly` | なし | 公開済みの `entry` → 翌日分の `odds` → `horse` |
 | 開催当日の収集 | `keiba-collector-live` | 通常はなし。復旧のみ `--recover-only` | 全会場の発走時刻に合わせて `entry`・`odds`・`result` を取得 |
 | 出馬表更新 | `keiba-collector-entry` | `RACE_ID` | 指定した1レースの `entry` のみ |
@@ -32,13 +32,26 @@ gcloud run jobs execute keiba-collector-history --region=asia-northeast1 --args=
 
 Cloud Run で年単位なら `--args=2025,--quick-load`、前月分なら `--args=--previous-month,--quick-load` を使います。
 
+### 確定発売票数（votes）
+
+`history` は [JRAの発売票数PDF](https://www.jra.go.jp/datafile/seiseki/report/) の通常の公開期間に合わせ、日本時間で昨日までの60日間と指定期間が重なる範囲を処理します。対象は結果取得済みのJRAレースです。毎月2日の前月分の定期実行にも含みます。発走前や当日の予測には利用できません。
+
+- 同じ会場・開催日のレースをID順に処理し、KeibaScraper のPDF解析結果を再利用します。発売された券種ごとに全買い目を一括で保存します。未発売の枠連は保存しません。
+- 結果がそろった月も票数の未取得分は確認します。すでに票数を保存したレースは再取得しません。1件の取得・解析失敗は他のレースを止めず、最後に `api=votes` と対象IDを記録します。未掲載の場合は公開期間内に再実行してください。
+- `--votes-only` は保存済みの結果を参照し、発売票数だけを補います。結果・オッズ・競走馬は変更しません。`--quick-load` との併用はできません。
+
+```bash
+python -m keiba_collector history 2026 12 --votes-only
+gcloud run jobs execute keiba-collector-history --region=asia-northeast1 --args=2026,12,--votes-only --wait
+```
+
 ## 定期実行
 
 Cloud Scheduler から次の3ジョブを日本時間（`Asia/Tokyo`）で起動します。
 
 | ジョブ | 実行日時 | 対象 |
 |---|---|---|
-| `history` | 毎月2日 00:00 | 前月の1か月分。1月2日は前年12月分 |
+| `history` | 毎月2日 00:00 | 前月の結果・オッズ・発売票数・馬。1月2日は前年12月分 |
 | `weekly` | 毎週金曜・土曜 20:00 | 起動日から7日後までの公開済み出馬表と競走馬、翌日開催分の前日オッズ |
 | `live` | 毎日 08:30 | 当日分。非開催日は一覧を確認して終了 |
 
@@ -102,12 +115,13 @@ gcloud run jobs execute keiba-collector-live --region=asia-northeast1 --args=--r
 
 **REPLACE** はユニークキー単位の DELETE & INSERT です。未登録なら追加し、登録済みならレコード全体を置換します。項目単位の補完はしません。表の「—」は書き込みなしです。
 
-| KeibaScraper API | races | runners | payouts・refunds | odds | horses |
-|---|---|---|---|---|---|
-| `entry` | REPLACE | REPLACE | — | — | — |
-| `result` | REPLACE | REPLACE | REPLACE | — | — |
-| `horse` | 結果未取得のみ REPLACE | 結果未取得のみ REPLACE | — | — | REPLACE |
-| `odds` | — | — | — | REPLACE | — |
+| KeibaScraper API | races | runners | payouts・refunds | odds | horses | votes |
+|---|---|---|---|---|---|---|
+| `entry` | REPLACE | REPLACE | — | — | — | — |
+| `result` | REPLACE | REPLACE | REPLACE | — | — | — |
+| `horse` | 結果未取得のみ REPLACE | 結果未取得のみ REPLACE | — | — | REPLACE | — |
+| `odds` | — | — | — | REPLACE | — | — |
+| `votes` | — | — | — | — | — | 未取得レースのみ追加 |
 
 **`horse` の過去走と `weekly` の出馬表更新は、保存済みの `result` があるレースを丸ごと除外します。** 手動の `entry` ジョブは従来どおり指定レースを置換します。 実際に `horse` を呼んだ馬のプロフィールは毎回更新します。対象期間外でも結果未取得の過去走は開催年月のファイルに保存します。JRAレースは後日 `history` で結果を取得するとその成績が反映されます。
 
@@ -127,6 +141,7 @@ KeibaScraper 4.0.5 から、地方・海外などJRAの結果リンクがない�
 | `runners` | `race_id + horse_id` | 1レースの1頭。片方の馬IDがない場合のみ馬番で照合 |
 | `payouts`・`refunds` | `race_id` | レースの払戻・返還一覧 |
 | `odds` | `race_id + source_time` | 前日 `0000`、実取得分 `HHmm`（JST）、最終 `9999` ごとの全8券種 |
+| `votes` | `race_id + bet_type` | 券種の全買い目。明細キーはさらに `numbers` を加える |
 | `horses` | `horse_id` | 1頭のプロフィール・血統 |
 
 取得元をキーに含めません。同じレースでも、今回受け取っていない馬の行や別時刻のオッズは保持します。[判定例と例外](docs/merge-rules.md)
@@ -215,6 +230,8 @@ python -m keiba_collector api
 | `/stats/yearly` | 年別の配列（`year` は数値） |
 | `/stats/monthly?year=2026` | 年月別の配列。年を省略すると全期間 |
 | `/stats/daily?year=2026&month=11` | 開催日別の配列 |
+| `/stats/votes?year=2026&month=12` | 発売票数の券種別集計。全期間・年・年月に対応 |
+| `/votes/{race_id}?bet_type=win&limit=50` | 全券種の集計と、指定条件の買い目別明細 |
 | `/stats/storage` | 全体とデータ別のファイル数、バイト数、最終更新日時 |
 | `/quality?year=2026&month=11&limit=100` | 取得率、欠損件数・ID、重複件数 |
 | `/schema` | 論理データごとの一意キーと Parquet の列型 |
@@ -240,6 +257,14 @@ if cards:
 
 一覧は `date`、`count`、`races` を返します。該当日が未収集の場合も一覧は空配列です。詳細は未登録なら HTTP 404、不正な日付や ID は HTTP 422 です。時刻は日本時間の `HH:MM`、不明な値は `null` です。出馬表や馬の過去走だけが保存されたレースは `has_result=false` で、出走馬が一部しか登録されていない場合があります。詳細に時系列オッズは含みません。
 
+### 発売票数を調べる
+
+MCP の `vote_statistics(year=2026, month=12)` と `votes(race_id="2026122007040601", bet_type="win")` は上記の集計と明細に対応します。
+
+`bet_type` は `win`・`place`・`bracket`・`quinella`・`wide`・`exacta`・`trio`・`trifecta` から指定します。省略すると全券種です。`winners_only=true` は的中分だけに絞ります。`markets` は常に全発売券種、`total` は絞り込み後の明細数です。明細は `tickets` に既定50件、最大500件を返します。`next_offset` を次の `offset` に指定し、`null` で終了します。`limit=0` は集計のみです。未取得レースは HTTP 404 です。
+
+`votes` は100円単位の票数、`amount_yen` は円、`vote_share` は得票率（0〜1）、`popularity` は人気順、`is_winner` は的中、`refunded` は返還を示します。返還票は有効票に含めません。票数表示なしの `null` と0票を区別します。買い目に繰り返される `total_votes` は券種全体の値なので、合計には `markets` を使います。
+
 ### 集計と品質の読み方
 
 `/stats`、`/stats/daily`、`/quality` は全期間、年指定、年月指定に対応します。月だけの指定はできません。時系列の配列にはデータまたは欠損記録がある期間だけが入ります。
@@ -261,16 +286,20 @@ if cards:
 | `intraday_odds_races` | 当日の時系列（`HHmm`、発走直後を含む）が1件以上あるレース数 |
 | `intraday_odds` | 当日の時系列の行数。前日分と確定分を除く |
 | `final_odds_races` | 日別ファイルに確定オッズ（`9999`）があるレース数 |
+| `vote_races` / `vote_selections` | 発売票数を保存したレース数・買い目明細数 |
+| `total_votes` / `vote_amount_yen` | 返還分を除いた有効票数・金額（円） |
+| `refunded_votes` | 返還された票数 |
 
 同じレースに前日・当日・確定があれば各区分に1回ずつ数えます。3区分は取得分をキーとする新形式を前提にしています。旧形式が残る環境では発走時刻で保存した確定値も当日時系列に数えられます。
 
 例えば2レースでそれぞれ3時点と1時点を保存した場合、`odds=4`、`odds_races=2` です。集計期間は開催日で決まります。買い目の明細は集計時に読み込みません。
 
-鮮度の4項目は対象データがなければ `null` です。
+鮮度の5項目は対象データがなければ `null` です。
 
 - `earliest_race_date` は保存済みレースの最古の開催日で、疑似IDを含みます。
 - `latest_result_date` は結果取得済みJRAレースの最新開催日です。
 - `latest_entry_date` は保存中の出馬表の最新開催日です。取得元の列がないため、結果未取得で発走時刻があるJRAレースから判定します。結果に置き換わった出馬表や時刻不明の行は含みません。
+- `latest_vote_date` は発売票数を保存した最新の開催日です。
 - `latest_odds_at` は日別履歴の実際の取得日時 `collected_at` の最大値（日本時間）です。
 
 年別集計は `/stats/yearly`、月次の処理状況は `/stats/monthly?year=2026`、欠損IDは `/quality?year=2026&month=11` で確認できます。月別の `closed` は過去月の処理が済んだかどうか、`before` は直近の月次処理の対象外となる最初の日付です。未処理の場合はそれぞれ `false` と `null` です。
@@ -280,6 +309,8 @@ if cards:
 1. `result_failures` は月別ファイルに結果の取得失敗が記録され、未解消のレースです。`pending_results` はそれ以外の結果未取得分で、馬の過去走から登録されたレースなどを含みます。この2つの `count` の合計が `results.missing` です。
 2. `cancelled` は保存データまたは月別の記録から判別できた取りやめ分です。結果が保存済みの場合は結果を優先します。
 3. `odds` は月別結果に含まれるオッズ、`final_odds` は日別の `9999` について、結果取得済みレースのうち何件に保存されているかを確認します。
+
+4. `votes` の分母は昨日までの60日間にある結果取得済みのJRAレースです。期間指定時はその範囲との共通部分を使います。月次バッチ前の未取得分や、まだ公開されていない分も欠損に含みます。
 
 - 取得率 `coverage_pct` は 0〜100 で、分母がゼロなら `null` です。結果は昨日までの保存済みJRAレース、取得済みの結果と月別の欠損 ID の和集合から確認済みの取りやめを除いた数が分母です。今日以降の未確定の出馬表は欠損に含めません。オッズは結果取得済みのレース、馬は出走データの異なる馬 ID が分母です。保存記録が一切ない開催は判定できません。
 - `limit` は各 `missing_ids` または `ids` の最大表示件数（既定 100、0〜1000）です。欠損件数や取得率には影響しません。`duplicates` は同じキーの2件目以降の件数です。馬プロフィールの重複は常にマスタ全体を調べます。
@@ -291,9 +322,14 @@ if cards:
 ```text
 horses/data.parquet
 odds/year=2025/month=06/day=01/odds.parquet
+votes/year=2026/month=12/day=20/votes.parquet
 results/year=2024/month=12/results.parquet
 results/year=2025/month=01/results.parquet
 ```
+
+`votes.parquet` は日別で、1行が1レースの1券種です。票数統計では集計列だけを読み、ネストされた `tickets` は明細取得時に読みます。
+
+KeibaScraper 4.0 系の月別ファイルはそのまま読めます。既存の `incidents`（競走中の出来事等）、`training_center`（調教師の所属）、`blinkers`（ブリンカー着用）のない行は `null` を返します。未記録は非着用の `false` と異なります。次回の月別保存時に新形式にそろえます。結果取得済みのレースを自動で再取得することはありません。
 
 `horses/data.parquet` は1行が1頭のプロフィールです。`results.parquet` は1行が1レースです。16文字の文字列 `race_id` をキーとし、Race の各フィールドに加えて、取得済みの `runners` と券種別の `odds` をネストしています。買い目の `numbers` は枠連だけ枠番で、それ以外は馬番です。複勝とワイドは `odds_min`・`odds_max` を使います。月別の `odds` には `live` の発走20分後または `history` で取得した1回分が入ります。`odds` ジョブは日別の履歴だけを更新します。
 

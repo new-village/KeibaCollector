@@ -152,7 +152,9 @@ def test_history_period(monkeypatch, tmp_path, day, args, expected, quick_load):
     flags = ["--quick-load"] if quick_load else []
     monkeypatch.setattr("sys.argv", ["keiba_collector", "history", *args, *flags])
     main()
-    run.assert_called_once_with(tmp_path, *expected, quick_load=quick_load)
+    run.assert_called_once_with(
+        tmp_path, *expected, quick_load=quick_load, votes_only=False
+    )
 
 
 def prices(rid, stamp=time.min, value=2.5):

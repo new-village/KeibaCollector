@@ -83,6 +83,8 @@ def test_read_with_key(gateway, auth):
         "list_races",
         "race_detail",
         "statistics",
+        "votes",
+        "vote_statistics",
         "storage",
         "quality",
         "schema",
@@ -167,3 +169,35 @@ def test_yearly_rest_and_mcp(gateway):
         "isError"
     ]
     assert backend.call_count == 2
+
+
+def test_vote_routes_and_mcp(gateway):
+    client, backend = gateway
+    rid = "2026122007040601"
+    path = "/votes/" + rid
+    assert (
+        client.get(
+            path + "?bet_type=win&limit=1&winners_only=true&offset=2", headers=AUTH
+        ).status_code
+        == 200
+    )
+    backend.assert_called_with(
+        API,
+        path,
+        {"bet_type": "win", "limit": "1", "offset": "2", "winners_only": "true"},
+    )
+    for name, args, path in [
+        ("vote_statistics", {"year": 2026}, "/stats/votes"),
+        ("votes", {"race_id": rid, "bet_type": "win"}, "/votes/" + rid),
+    ]:
+        reply = client.post(
+            "/mcp",
+            headers={**ACCEPT, **AUTH},
+            json={
+                **MCP,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            },
+        )
+        assert not reply.json()["result"]["isError"]
+        assert backend.call_args.args[1] == path

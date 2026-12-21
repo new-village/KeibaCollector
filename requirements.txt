@@ -9,12 +9,13 @@ fastapi==0.168.0
 google-cloud-storage==3.18.2
 h11==0.16.0
 idna==3.22
-keibascraper==4.0.7
+keibascraper==4.2.0
 opentelemetry-api==1.46.1
 packaging==26.4
 pyarrow==26.0.1
 pydantic==2.14.4
 pydantic_core==2.50.5
+pypdf==7.4.2
 requests==2.34.2
 soupsieve==4.1.5
 starlette==1.10.0

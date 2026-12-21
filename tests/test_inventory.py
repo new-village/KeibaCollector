@@ -54,6 +54,7 @@ def test_storage_listing_and_shared_cache(tmp_path):
         assert storage["files"] == 2 and storage["bytes"] == old.size + profiles.size
         assert not (old.calls or profiles.calls or ignored.calls)
         assert client.get("/stats?year=2024").json()["odds"] == 0
+        assert client.get("/stats/votes").json() == {}
         assert old.calls == 0
         assert client.get("/stats").json()["horses"] == 1
         assert client.get("/stats/yearly").json()[0]["odds"] == 1

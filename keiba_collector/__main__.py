@@ -31,7 +31,9 @@ def numeric(pattern, label):
 def main():
     parser = argparse.ArgumentParser(prog="keiba-collector")
     commands = parser.add_subparsers(required=True, dest="command")
-    history = commands.add_parser("history", help="Collect results, odds, then horses")
+    history = commands.add_parser(
+        "history", help="Collect results, odds, votes, then horses"
+    )
     period = history.add_mutually_exclusive_group(required=True)
     period.add_argument(
         "year", nargs="?", metavar="YYYY", type=numeric("[1-9][0-9]{3}", "YYYY")
@@ -47,7 +49,13 @@ def main():
         nargs="?",
         type=numeric("0?[1-9]|1[0-2]", "1-12 or 01-12"),
     )
-    history.add_argument(
+    mode = history.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--votes-only",
+        action="store_true",
+        help="Collect only missing final ticket reports for saved results in the past 60 days",
+    )
+    mode.add_argument(
         "--quick-load",
         action="store_true",
         help="Skip horse profiles and history for horse IDs already in horses/data.parquet",
@@ -114,7 +122,13 @@ def main():
         else:
             year = int(args.year)
             month = int(args.month) if args.month else None
-        jobs.history(args.data_dir, year, month, quick_load=args.quick_load)
+        jobs.history(
+            args.data_dir,
+            year,
+            month,
+            quick_load=args.quick_load,
+            votes_only=args.votes_only,
+        )
     elif args.command == "weekly":
         jobs.weekly(args.data_dir)
     elif args.command == "live":

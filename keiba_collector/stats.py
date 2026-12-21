@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pyarrow.parquet as pq
 from pydantic import BaseModel
@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from .ids import CANCELLED, is_synthetic
 from .odds import JST
 from .storage import collection_metadata
+from .votes import REPORT_DAYS, read_votes
 
 
 class Counts(BaseModel):
@@ -26,6 +27,12 @@ class Counts(BaseModel):
     intraday_odds_races: int
     intraday_odds: int
     final_odds_races: int
+    vote_races: int
+    vote_selections: int
+    total_votes: int
+    vote_amount_yen: int
+    refunded_votes: int
+    latest_vote_date: date | None
     earliest_race_date: date | None
     latest_result_date: date | None
     latest_entry_date: date | None
@@ -70,6 +77,7 @@ class Quality(BaseModel):
     cancelled: RaceIds
     result_failures: RaceIds
     pending_results: RaceIds
+    votes: Coverage
     final_odds: Coverage
     odds: Coverage
     horses: Coverage
@@ -87,6 +95,21 @@ class Storage(Size):
     datasets: dict[str, Size]
 
 
+class VoteMarket(BaseModel):
+    races: int = 0
+    total_votes: int = 0
+    amount_yen: int = 0
+    refunded_votes: int = 0
+    selections: int = 0
+
+    def add(self, other):
+        self.races += other.races
+        self.total_votes += other.total_votes
+        self.amount_yen += other.amount_yen
+        self.refunded_votes += other.refunded_votes
+        self.selections += other.selections
+
+
 @dataclass
 class Totals:
     races: int = 0
@@ -100,6 +123,10 @@ class Totals:
     advance_ids: set[str] = field(default_factory=set)
     intraday_ids: set[str] = field(default_factory=set)
     intraday_snapshots: int = 0
+    vote_ids: set[str] = field(default_factory=set)
+    markets: dict[str, VoteMarket] = field(
+        default_factory=lambda: defaultdict(VoteMarket)
+    )
     final_ids: set[str] = field(default_factory=set)
     latest_odds_at: datetime | None = None
     latest_entry_date: date | None = None
@@ -126,6 +153,9 @@ class Totals:
         self.intraday_ids.update(other.intraday_ids)
         self.intraday_snapshots += other.intraday_snapshots
         self.final_ids.update(other.final_ids)
+        self.vote_ids.update(other.vote_ids)
+        for market, totals in other.markets.items():
+            self.markets[market].add(totals)
         if other.latest_odds_at and (
             not self.latest_odds_at or other.latest_odds_at > self.latest_odds_at
         ):
@@ -158,6 +188,14 @@ class Totals:
             intraday_odds_races=len(self.intraday_ids),
             intraday_odds=self.intraday_snapshots,
             final_odds_races=len(self.final_ids),
+            vote_races=len(self.vote_ids),
+            vote_selections=sum(m.selections for m in self.markets.values()),
+            total_votes=sum(m.total_votes for m in self.markets.values()),
+            vote_amount_yen=sum(m.amount_yen for m in self.markets.values()),
+            refunded_votes=sum(m.refunded_votes for m in self.markets.values()),
+            latest_vote_date=date.fromisoformat(max(self.vote_ids)[:8])
+            if self.vote_ids
+            else None,
             earliest_race_date=date.fromisoformat(min(self.race_ids)[:8])
             if self.race_ids
             else None,
@@ -262,6 +300,33 @@ def odds_days(path):
     return days
 
 
+def vote_days(path):
+    days = defaultdict(Totals)
+    for row in read_votes(path, summary=True).to_pylist():
+        rid = row["race_id"]
+        day = days[rid[:8]]
+        day.vote_ids.add(rid)
+        total = row["total_votes"]
+        day.markets[row["bet_type"]].add(
+            VoteMarket(
+                races=1,
+                total_votes=total,
+                amount_yen=total * 100,
+                refunded_votes=row["refunded_votes"],
+                selections=row["selections"],
+            )
+        )
+    return days
+
+
+def market_totals(inventory, year, month):
+    totals = Totals()
+    for _, days in inventory.projections({"votes": vote_days}, year, month):
+        for day in days.values():
+            totals.add(day)
+    return totals.markets
+
+
 def horse_index(path):
     with pq.ParquetFile(path) as file:
         ids = file.read(columns=["horse_id"])["horse_id"].to_pylist()
@@ -273,7 +338,12 @@ def horse_index(path):
 
 
 def aggregate(inventory, year=None, month=None, *, group_by=0):
-    readers = {"results": result_days, "odds": odds_days, "horses": horse_index}
+    readers = {
+        "results": result_days,
+        "odds": odds_days,
+        "votes": vote_days,
+        "horses": horse_index,
+    }
     profiles, duplicate_horses = set(), 0
     groups = defaultdict(Totals)
     if not group_by:
@@ -314,7 +384,10 @@ def quality(inventory, year, month, limit):
     # A pending card/history can also have a recorded history request failure.
     failed = missing & totals.missing_results
     pending = missing - failed
+    since = (date.fromisoformat(today) - timedelta(days=REPORT_DAYS)).strftime("%Y%m%d")
+    vote_targets = {rid for rid in totals.results if since <= rid[:8] < today}
     return Quality(
+        votes=coverage(vote_targets, vote_targets - totals.vote_ids, limit),
         results=coverage(expected, missing, limit),
         cancelled=RaceIds(count=len(cancelled), ids=sorted(cancelled)[:limit]),
         result_failures=RaceIds(count=len(failed), ids=sorted(failed)[:limit]),
@@ -333,7 +406,9 @@ def quality(inventory, year, month, limit):
 
 
 def storage(inventory):
-    report = Storage(datasets={name: Size() for name in ("results", "odds", "horses")})
+    report = Storage(
+        datasets={name: Size() for name in ("results", "odds", "votes", "horses")}
+    )
     for item in inventory.files():
         for group in (report, report.datasets[item.dataset]):
             group.files += 1
