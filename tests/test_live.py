@@ -25,7 +25,10 @@ def at(value):
 
 
 def window(post):
-    return [(at(post) - m * live.MINUTE).strftime("%H:%M") for m in range(10, -2, -1)]
+    return [
+        (at(post) - m * live.MINUTE).strftime("%H:%M")
+        for m in (10, 5, 4, 3, 2, 1, 0, -1)
+    ]
 
 
 class Day:
@@ -114,12 +117,12 @@ def test_full_day_three_tracks_36_races(tmp_path, caplog):
     entries = read_rows(partition(tmp_path, 2026, 12))
     quotes = read_history(history_path(tmp_path, RID))
     # Two post observations and the final price share the same JRA stamp.
-    assert len(day.odds_at) == 540
+    assert len(day.odds_at) == 396
     assert (
-        "odds_due=540 odds_received=540 distinct_keys=540 missed=0 late=0 collisions=0"
+        "odds_due=396 odds_received=396 distinct_keys=396 missed=0 late=0 collisions=0"
         in caplog.text
     )
-    assert len(entries) == 36 and len(quotes) == 540
+    assert len(entries) == 36 and len(quotes) == 396
     assert summary(partition(tmp_path, 2026, 12))["pending_results"] == []
     assert len([k for k, r, t in day.calls if k == "result"]) == 36
     for rid, post in posts.items():
@@ -137,10 +140,8 @@ def test_full_day_three_tracks_36_races(tmp_path, caplog):
         assert cards[1:] == [
             (stamp - m * live.MINUTE).strftime("%H:%M") for m in (50, 30, 10)
         ]
-        expected = [
-            (stamp - m * live.MINUTE).strftime("%H:%M")
-            for m in (60, 30, *range(10, -2, -1))
-        ]
+        expected = [(stamp - m * live.MINUTE).strftime("%H:%M") for m in (60, 30)]
+        expected.extend(window(post.strftime("%H:%M")))
         assert day.quotes(rid) == expected + [
             (stamp + 20 * live.MINUTE).strftime("%H:%M")
         ]
@@ -163,13 +164,12 @@ def test_restart_skips_elapsed_slots(tmp_path):
     day = Day({RID: time(10), OTHER: time(9, 30)}, "09:55:15")
     day.run(tmp_path)
     assert [t.strftime("%H:%M:%S") for _, t in day.odds_at] == [
-        "09:55:30",
-        "09:56:30",
-        "09:57:30",
-        "09:58:30",
-        "09:59:30",
-        "10:00:30",
-        "10:01:30",
+        "09:56:00",
+        "09:57:00",
+        "09:58:00",
+        "09:59:00",
+        "10:00:00",
+        "10:01:00",
         "10:20:00",
     ]
     assert day.quotes(OTHER) == []
@@ -180,7 +180,7 @@ def test_restart_skips_elapsed_slots(tmp_path):
 def test_same_minute_prefers_odds_and_closer_post(tmp_path):
     late = "2026121309050401"
     day = Day({RID: time(10, 30), OTHER: time(10, 1), late: time(10, 50)})
-    day.run(tmp_path, replace(SETTINGS, odds_window_second=0))
+    day.run(tmp_path)
     assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
         ("odds", OTHER),
         ("entry", RID),
@@ -252,16 +252,16 @@ def test_odds_error_does_not_stop_other_slots(tmp_path):
     with pytest.raises(RuntimeError, match="1 failed"):
         day.run(tmp_path)
     rows = read_history(history_path(tmp_path, RID))
-    assert len(rows) == 28 and all((r, "0959") in rows for r in (RID, OTHER))
+    assert len(rows) == 20 and all((r, "0959") in rows for r in (RID, OTHER))
 
 
 def test_skip_late_response_at_shutdown(tmp_path):
-    day = Day({RID: time(17), OTHER: time(17, 1)}, "16:59:30")
+    day = Day({RID: time(17), OTHER: time(17, 1)}, "16:59:00")
     load = day.load
 
     def slow_quote(kind, rid):
         if kind == "odds":
-            day.step = 31
+            day.step = 61
         return load(kind, rid)
 
     day.load = slow_quote
@@ -341,7 +341,7 @@ def test_result_unpublished_does_not_discard_entry_or_block_other_results(tmp_pa
     assert rows[RID]["runners"][0].as_py()[0]["rank"] is None
     assert rows[OTHER]["runners"][0].as_py()[0]["rank"] == 1
     quotes = read_history(history_path(tmp_path, RID))
-    assert len(quotes) == 30 and (RID, "9999") in quotes
+    assert len(quotes) == 22 and (RID, "9999") in quotes
 
 
 def test_result_cutoff_and_restart_after_post(tmp_path):
@@ -355,7 +355,7 @@ def test_result_cutoff_and_restart_after_post(tmp_path):
 def test_result_lower_priority_than_odds_and_entry_same_minute(tmp_path):
     late = "2026121309050401"
     day = Day({RID: time(9, 40), OTHER: time(10, 1), late: time(10, 50)})
-    day.run(tmp_path, replace(SETTINGS, odds_window_second=0))
+    day.run(tmp_path)
     assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
         ("odds", OTHER),
         ("entry", late),
@@ -396,7 +396,7 @@ def test_result_survives_missing_final_quote(tmp_path, issue):
     assert summary(path)["missing_odds"] == [RID]
     quotes = read_history(history_path(tmp_path, RID))
     assert (RID, "9999") not in quotes
-    assert len(quotes) == {"empty": 12, "stale": 15, "unavailable": 14}[issue]
+    assert len(quotes) == {"empty": 8, "stale": 11, "unavailable": 10}[issue]
 
 
 def test_result_parse_error_still_saves_post_odds(tmp_path):
@@ -432,7 +432,7 @@ def test_blocked_writer_does_not_delay_next_fetch(tmp_path, monkeypatch):
     monkeypatch.setattr(lw, "save_history", slow_save)
     day.load = fetch
     day.run(tmp_path)
-    assert len(read_history(history_path(tmp_path, RID))) == 15
+    assert len(read_history(history_path(tmp_path, RID))) == 11
     assert not lw.Store(tmp_path).pending()
 
 
@@ -468,7 +468,7 @@ def test_utc_host_and_clock_adjustment_keep_three_minute_slot(tmp_path):
 
     def sleep(seconds):
         nonlocal adjusted
-        if not adjusted and day.current == at("09:26:25"):
+        if not adjusted and day.current == at("09:25:55"):
             day.sleep(10)  # Simulate a forward adjustment during the wait.
             adjusted = True
         day.sleep(seconds)
@@ -477,11 +477,11 @@ def test_utc_host_and_clock_adjustment_keep_three_minute_slot(tmp_path):
         tmp_path, day, SETTINGS, now=lambda: day.current.astimezone(UTC), sleep=sleep
     )
     day.race_list.assert_called_once_with(2026, 12, 13)
-    assert adjusted and at("09:26:40") in calls
-    assert at("09:27:30") in calls
+    assert adjusted and at("09:26:10") in calls
+    assert at("09:27:00") in calls
     assert read_history(history_path(tmp_path, RID))[RID, "0927"]["collected_at"][
         0
-    ].as_py() == at("09:27:30")
+    ].as_py() == at("09:27:00")
 
 
 def test_minute_window_keeps_repeated_jra_stamps_and_post_quotes(tmp_path):
@@ -501,12 +501,13 @@ def test_minute_window_keeps_repeated_jra_stamps_and_post_quotes(tmp_path):
     assert [t.strftime("%H:%M:%S") for _, t in day.odds_at] == [
         "14:40:00",
         "15:10:00",
-        *[f"15:{m}:30" for m in range(30, 42)],
+        "15:30:00",
+        *[f"15:{m}:00" for m in range(35, 42)],
         "16:00:00",
     ]
     saved = read_history(history_path(tmp_path, RID))
-    assert len(saved) == 15
-    for m in range(30, 40):
+    assert len(saved) == 11
+    for m in (30, 35, 36, 37, 38, 39):
         q = saved[RID, f"15{m}"]["win"][0].as_py()[0]
         assert q["odds"] == m and q["source_time"] == time(14, 39)
     for key in ["1540", "1541", "9999"]:
@@ -549,7 +550,7 @@ def test_quote_due_during_other_venue_work_precedes_result(tmp_path):
 def test_seconds_config_validation_and_legacy_default(tmp_path):
     path = tmp_path / "live.toml"
     text = CONFIG.read_text()
-    key = "odds_window_second = 30"
+    key = "odds_window_second = 0"
     for bad in ("true", "-1", "60", "[30]"):
         path.write_text(text.replace(key, "odds_window_second = " + bad))
         with pytest.raises(ValueError, match="window second"):
@@ -602,7 +603,7 @@ def test_observations_never_substitute_for_final_after_change(tmp_path):
 def test_post_observation_cut_off_at_1700(tmp_path):
     day = Day({RID: time(16, 59)}, "16:58:31")
     day.run(tmp_path)
-    assert day.odds_at == [(RID, at("16:59:30"))]
+    assert day.odds_at == [(RID, at("16:59:00"))]
     assert list(read_history(history_path(tmp_path, RID))) == [(RID, "1659")]
 
 
@@ -621,8 +622,10 @@ def test_summary_distinguishes_missing_unconfirmed_and_colliding_quotes(
 
     def slow(kind, rid):
         data = load(kind, rid)
-        if kind == "odds" and day.current == at("09:58:30"):
-            day.sleep(31)
+        if kind == "odds" and day.current == at("09:58:00"):
+            day.sleep(61)
+        elif kind == "odds" and day.current == at("09:59:01"):
+            day.sleep(1)
         return data
 
     day.load = slow
@@ -634,7 +637,7 @@ def test_summary_distinguishes_missing_unconfirmed_and_colliding_quotes(
     )
     assert f"missing_results=['{RID}'] missing_finals=['{RID}']" in summary_line
     rows = read_history(history_path(tmp_path, RID))
-    assert rows[RID, "0959"]["collected_at"][0].as_py() == at("09:59:30")
+    assert rows[RID, "0959"]["collected_at"][0].as_py() == at("09:59:02")
 
 
 def test_time_limited_observation_precedes_delayed_settlement(tmp_path):
@@ -648,9 +651,11 @@ def test_time_limited_observation_precedes_delayed_settlement(tmp_path):
 
     day.load = staggered
     day.run(tmp_path)
-    assert day.calls[2:5] == [
+    assert day.calls[2:6] == [
         ("odds", OTHER, "10:00"),
         ("result", RID, "10:00"),
+        ("odds", OTHER, "10:01"),
         ("odds", RID, "10:01"),
     ]
-    assert (OTHER, "1000") in read_history(history_path(tmp_path, OTHER))
+    saved = read_history(history_path(tmp_path, OTHER))
+    assert {(OTHER, "1000"), (OTHER, "1001"), (RID, "9999")} <= saved.keys()

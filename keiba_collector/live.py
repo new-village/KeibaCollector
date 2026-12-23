@@ -342,7 +342,7 @@ def _collect(writer, client, settings, now, sleep, stopping):
                         logger.warning("Discarding late pre-race odds for %s", rid)
                         report.errors += 1
                         continue
-                    # +0:30 and +1:30 are observations, even with a post-time stamp.
+                    # Only the settlement request can confirm a final price.
                     confirmed_post = result_posts.get(rid, event.post.time())
                     final = event.kind == "post_odds" and (
                         row["source_time"][0].as_py() == confirmed_post.strftime("%H%M")
