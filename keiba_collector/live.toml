@@ -2,11 +2,11 @@
 start_time = "08:30"
 end_time = "17:00"
 entry_minutes_before = [50]
-odds_minutes_before = [60, 30, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
-# 0 is the scheduled post minute. These are observations, not final prices.
+odds_minutes_before = [60, 30, 10, 5, 4, 3, 2, 1]
+# 0 is the scheduled post minute. Both observations stay in the daily history.
 odds_minutes_after = [0, 1]
-# From ten minutes before post through the last observation above.
-odds_window_second = 30
+# Start each scheduled observation on the minute.
+odds_window_second = 0
 # The 50-minute check reuses the entry update above.
 check_minutes_before = [50, 30, 10]
 # Collect result and odds together after the latest known post time.
