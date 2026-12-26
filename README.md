@@ -4,6 +4,8 @@ KeibaCollector は、[KeibaScraper 4.2.0](https://github.com/new-village/KeibaSc
 
 ローカルでは Python から実行して指定のディレクトリに保存できます。Google Cloud では同じコンテナイメージから5つの Cloud Run Job を実行し、Cloud Storage に保存します。統計・収集状況・レースを確認する[参照用 API](#参照api) は、別の Cloud Run Service `keiba-collector-api` で動作します。
 
+[設計方針と当日収集・参照 API の役割](docs/architecture.md)
+
 ## ジョブ一覧
 
 | 処理 | Cloud Run Job | 引数 | 取得する API と順序 |
