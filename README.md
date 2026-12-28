@@ -10,6 +10,12 @@ KeibaCollector は、[KeibaScraper](https://github.com/new-village/KeibaScraper)
 | [予想用に今後の出馬表を準備する](#予想用の出馬表を定期的に更新する) | `weekly` |
 | [開催日に出馬表と結果を更新する](#開催日にも更新する) | `live` |
 
+## 利用上の注意
+
+- JRAの利用条件を確認し、良識の範囲内でご利用ください。サイトに過度な負荷をかけないよう、実行間隔を十分に空け、同時実行数を抑えてください。
+- 書き込みの競合を防ぐため、同じ保存先で複数の収集を同時に実行しないでください。
+- 本ツールはご自身の責任でご利用ください。開発者は、本ツールの利用により生じた損害やトラブルについて責任を負いません。
+
 ## 準備
 
 [uv](https://docs.astral.sh/uv/getting-started/installation/) と Git を使います。以下は macOS・Linux での実行例です。
@@ -68,5 +74,3 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ## 関連ガイド
 
 [当日の更新時刻を変える](docs/live.md) · [保存したデータを読む](docs/data.md) · [Google Cloudで定期実行する](cloud/README.md) · [設計方針](docs/architecture.md)
-
-JRAの利用条件を確認し、同じ保存先で複数の収集を同時に実行しないでください。
