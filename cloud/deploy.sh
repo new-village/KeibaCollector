@@ -8,16 +8,16 @@ volume="name=data,type=cloud-storage,bucket=$PROJECT_ID-$name,mount-options=uid=
 common=(--project="$PROJECT_ID" --region="$region" --image="$image" --quiet
         --clear-volumes --clear-volume-mounts
         "--add-volume-mount=volume=data,mount-path=/data")
-read -r -a jobs <<< "${COLLECTOR_JOBS:-history entries}"
+read -r -a jobs <<< "${COLLECTOR_JOBS:-history weekly live}"
 if [[ "${LIVE_ONLY:-0}" == 1 ]]; then jobs=(live); fi
 
 # Validate the whole selection before changing any job.
 if [[ ${#jobs[@]} == 0 ]]; then echo "Empty job selection" >&2; exit 2; fi
 for job in "${jobs[@]}"; do
   case "$job" in
-    history|entries|weekly|entry|odds) ;;
+    history|weekly|entry|odds) ;;
     live)
-      if [[ ! "${LIVE_CONFIG_SECRET:-}" =~ ^[a-zA-Z0-9_-]+:[1-9][0-9]*$ ]]; then
+      if [[ -n "${LIVE_CONFIG_SECRET:-}" && ! "$LIVE_CONFIG_SECRET" =~ ^[a-zA-Z0-9_-]+:[1-9][0-9]*$ ]]; then
         echo "Set LIVE_CONFIG_SECRET to a Secret Manager name:version." >&2
         exit 2
       fi ;;
@@ -31,12 +31,17 @@ for job in "${jobs[@]}"; do
   env_vars="DATA_DIR=/data"
   case "$job" in
     history) timeout=72h; args=--previous-month ;;
-    entries|weekly) timeout=4h ;;
+    weekly) timeout=4h ;;
     live)
-      timeout=9h
+      # Runaway protection. Normal completion follows the last race.
+      timeout=12h
       env_vars+=",LIVE_BUCKET=$PROJECT_ID-$name"
-      args=--config=/etc/keiba/config.toml
-      extra=("--set-secrets=/etc/keiba/config.toml=$LIVE_CONFIG_SECRET") ;;
+      if [[ -n "${LIVE_CONFIG_SECRET:-}" ]]; then
+        args=--config=/etc/keiba/config.toml
+        extra=("--update-secrets=/etc/keiba/config.toml=$LIVE_CONFIG_SECRET")
+      else
+        extra=(--remove-secrets=/etc/keiba/config.toml)
+      fi ;;
     *) timeout=10m ;;
   esac
   if [[ "$job" != live ]]; then env_vars+=",BATCH_BUCKET=$PROJECT_ID-$name"; fi

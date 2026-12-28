@@ -21,7 +21,7 @@
 | `/stats/monthly?year=2026` | 年月別の配列。年を省略すると全期間 |
 | `/stats/daily?year=2026&month=11` | 開催日別の配列 |
 | `/stats/votes?year=2026&month=12` | 発売票数の券種別集計。全期間・年・年月に対応 |
-| `/live/{race_id}` | 追加ジョブの[収集記録と処理状況](live.md) |
+| `/live/{race_id}` | 当日の[収集記録と処理状況](live.md) |
 | `/votes/{race_id}?bet_type=win&limit=50` | 全券種の集計と、指定条件の買い目別明細 |
 | `/stats/storage` | 全体とデータ別のファイル数、バイト数、最終更新日時 |
 | `/quality?year=2026&month=11&limit=100` | 取得率、欠損件数・ID、重複件数 |

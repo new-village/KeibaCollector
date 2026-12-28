@@ -4,3 +4,4 @@
 keiba_collector/__pycache__/
 
 **/*.toml
+!keiba_collector/defaults.toml

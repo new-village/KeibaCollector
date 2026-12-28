@@ -1,5 +1,4 @@
 from collections import Counter
-from dataclasses import replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import Mock, call
@@ -9,6 +8,7 @@ import pytest
 
 from keiba_collector import live, live_view
 from keiba_collector.__main__ import main
+from keiba_collector.live import Settings, Update
 from keiba_collector.odds import JST, history_path, read_history
 from keiba_collector.storage import MARKETS, partition, read_rows, summary
 
@@ -137,7 +137,7 @@ def test_full_day_three_tracks_36_races(tmp_path, caplog):
         ) in day.calls
         assert entries[rid]["runners"][0].as_py()[0]["rank"] == 1
         assert entries[rid]["payouts"][0].as_py()[0]["payout_yen"] == 340
-        # One discovery, then exactly three checks, including the entry update.
+        # One discovery, then one entry refresh at each requested time.
         cards = [t for k, r, t in day.calls if k == "entry" and r == rid]
         assert cards[1:] == [
             (stamp - m * live.MINUTE).strftime("%H:%M") for m in (47, 21, 7)
@@ -153,11 +153,11 @@ def test_full_day_three_tracks_36_races(tmp_path, caplog):
     assert day.current < at("17:00")
 
 
-def test_non_meeting_day_and_outside_window(tmp_path):
+def test_non_meeting_day_at_any_start_time(tmp_path):
     for t in ("08:14", "08:15", "17:00", "18:00"):
         day = Day({}, t)
         day.run(tmp_path)
-        assert day.race_list.call_count == int(t == "08:15")
+        day.race_list.assert_called_once_with(2026, 12, 13)
         assert not day.calls
     assert not list(tmp_path.rglob("*.parquet"))
 
@@ -243,12 +243,12 @@ def test_cancelled_postponed_and_missing(tmp_path, caplog):
         == "stopped"
     )
     assert day.quotes() == ["08:45", "09:39"]
-    assert day.quotes(OTHER) == ["09:15"]
+    assert day.quotes(OTHER) == ["09:15", "15:50", "16:44", *window("17:05"), "17:25"]
     assert Counter(r for kind, r, _ in day.calls if kind == "odds") == {
         RID: 2,
-        OTHER: 1,
+        OTHER: 9,
     }
-    assert day.current < at("10:00")
+    assert day.current == at("17:25")
 
 
 def test_odds_error_does_not_stop_other_slots(tmp_path):
@@ -263,8 +263,8 @@ def test_odds_error_does_not_stop_other_slots(tmp_path):
     assert len(rows) == 14 and all((r, "0959") in rows for r in (RID, OTHER))
 
 
-def test_skip_late_response_at_shutdown(tmp_path):
-    day = Day({RID: time(17), OTHER: time(17, 1)}, "16:59:00")
+def test_late_pre_race_response_is_discarded(tmp_path):
+    day = Day({RID: time(17)}, "16:59:00")
     load = day.load
 
     def slow_quote(kind, rid):
@@ -274,29 +274,34 @@ def test_skip_late_response_at_shutdown(tmp_path):
 
     day.load = slow_quote
     with pytest.raises(RuntimeError, match="1 failed"):
-        day.run(tmp_path)
+        day.run(tmp_path, Settings((Update(-1, ("odds",), False),)))
     assert not list(tmp_path.rglob("*.parquet"))
-    assert day.quotes(OTHER) == []
 
 
-def test_custom_settings_and_invalid_offsets(tmp_path):
+def test_public_defaults_and_end_after_last_update(tmp_path):
+    day = Day({RID: time(17, 5)}, "16:35:18")
+    day.run(tmp_path, Settings.read())
+    assert day.calls == [
+        ("entry", RID, "16:35"),  # discovery also satisfies the due refresh
+        ("odds", RID, "16:35"),
+        ("result", RID, "17:25"),
+        ("odds", RID, "17:25"),
+    ]
+    assert day.current == at("17:25:00")
+    assert not (tmp_path / "live/updates").exists()
+
+
+def test_custom_settings_replace_defaults(tmp_path):
     day = Day({RID: time(10)})
-    day.run(
-        tmp_path,
-        replace(
-            SETTINGS,
-            entry_minutes_before=[40],
-            odds_minutes_before=[15],
-            odds_minutes_after=[],
-        ),
+    path = tmp_path / "custom.toml"
+    path.write_text(
+        '[[updates]]\noffset_minutes = -40\nfetch = ["entry"]\npublish = false\n'
+        '[[updates]]\noffset_minutes = -15\nfetch = ["odds"]\npublish = false\n'
     )
+    day.run(tmp_path, Settings.read(path))
     assert ("entry", RID, "09:20") in day.calls
-    assert day.quotes() == ["09:45", "10:20"]
-    for bad in ("[0]", "[false]", "[5,5]"):
-        path = tmp_path / "live.toml"
-        path.write_text(CONFIG.read_text().replace("[47]", bad))
-        with pytest.raises(ValueError):
-            live.Settings.read(path)
+    assert day.quotes() == ["09:45"]
+    assert day.current == at("09:45")
 
 
 def test_live_command(monkeypatch, tmp_path):
@@ -305,10 +310,8 @@ def test_live_command(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "sys.argv", ["keiba_collector", "live", "--data-dir", str(tmp_path)]
     )
-    with pytest.raises(SystemExit) as exc:
-        main()
-    assert exc.value.code == 2
-    run.assert_not_called()
+    main()
+    run.assert_called_once_with(tmp_path, None)
     monkeypatch.setattr(
         "sys.argv",
         [
@@ -324,7 +327,7 @@ def test_live_command(monkeypatch, tmp_path):
     assert run.call_args == call(tmp_path, CONFIG)
 
 
-def test_start_after_opening_minute_does_not_backfill(tmp_path):
+def test_start_after_scheduled_minute_does_not_backfill(tmp_path):
     day = Day({RID: time(9, 30)}, "08:16")
     day.run(tmp_path)
     assert day.quotes() == [
@@ -367,12 +370,15 @@ def test_result_unpublished_does_not_discard_entry_or_block_other_results(tmp_pa
     assert len(quotes) == 16 and (RID, "9999") in quotes
 
 
-def test_result_cutoff_and_restart_after_post(tmp_path):
+def test_restart_after_post_still_collects_results_at_1700(tmp_path):
     day = Day({RID: time(16, 30), OTHER: time(16, 40)}, "16:42")
     day.run(tmp_path)
-    assert [c for c in day.calls if c[0] == "result"] == [("result", RID, "16:50")]
-    assert day.current == at("16:50")
-    assert day.quotes() == ["16:50"] and day.quotes(OTHER) == []
+    assert [c for c in day.calls if c[0] == "result"] == [
+        ("result", RID, "16:50"),
+        ("result", OTHER, "17:00"),
+    ]
+    assert day.current == at("17:00")
+    assert day.quotes() == ["16:50"] and day.quotes(OTHER) == ["17:00"]
 
 
 def test_result_lower_priority_than_odds_and_entry_same_minute(tmp_path):
@@ -390,16 +396,8 @@ def test_result_lower_priority_than_odds_and_entry_same_minute(tmp_path):
 
 def test_result_config(tmp_path):
     day = Day({RID: time(10)})
-    day.run(tmp_path, replace(SETTINGS, post_race_delay_minutes=25))
+    day.run(tmp_path, Settings((Update(25, ("odds", "result"), False),)))
     assert day.calls[-2:] == [("result", RID, "10:25"), ("odds", RID, "10:25")]
-    path = tmp_path / "live.toml"
-    path.write_text(
-        CONFIG.read_text().replace(
-            "post_race_delay_minutes = 20", "post_race_delay_minutes = 0"
-        )
-    )
-    with pytest.raises(ValueError, match="post-race delay"):
-        live.Settings.read(path)
 
 
 @pytest.mark.parametrize("issue", ["unavailable", "stale", "empty"])
@@ -459,7 +457,7 @@ def test_blocked_writer_does_not_delay_next_fetch(tmp_path, monkeypatch):
     assert not lw.Store(tmp_path).pending()
 
 
-def test_pending_replayed_outside_window(tmp_path):
+def test_pending_replayed_before_discovery_on_a_quiet_day(tmp_path):
     from keiba_collector import live_writer as lw
 
     store = lw.Store(tmp_path)
@@ -468,7 +466,7 @@ def test_pending_replayed_outside_window(tmp_path):
     )
     day = Day({}, start="17:01")
     day.run(tmp_path)
-    day.race_list.assert_not_called()
+    day.race_list.assert_called_once_with(2026, 12, 13)
     assert summary(partition(tmp_path, 2026, 12))["pending_results"] == [RID]
     assert not store.pending()
 
@@ -499,7 +497,7 @@ def test_utc_host_and_clock_adjustment_keep_three_minute_slot(tmp_path):
     live.collect_day(
         tmp_path,
         day,
-        replace(SETTINGS, odds_minutes_before=[4, 3]),
+        Settings(tuple(Update(m, ("odds",), False) for m in (-4, -3))),
         now=lambda: day.current.astimezone(UTC),
         sleep=sleep,
     )
@@ -560,44 +558,61 @@ def test_expired_quote_never_replayed_as_post_observation(tmp_path):
 
 def test_quote_due_during_other_venue_work_precedes_result(tmp_path):
     late = "2026121309050401"
-    day = Day({RID: time(9, 40), OTHER: time(10, 1), late: time(10, 21)}, "09:58")
-    day.step = 5
-    day.run(tmp_path, replace(SETTINGS, odds_window_second=10))
+    day = Day({RID: time(9, 40), OTHER: time(10, 1), late: time(10, 46)}, "09:58")
+    load = day.load
+
+    def fetch(kind, rid):
+        value = load(kind, rid)
+        if kind == "entry" and day.current == at("09:59"):
+            day.sleep(62)
+        return value
+
+    day.load = fetch
+    day.run(tmp_path)
     assert [(k, r) for k, r, t in day.calls if t == "10:00"] == [
-        ("entry", late),
-        ("odds", late),
         ("odds", OTHER),
         ("result", RID),
         ("odds", RID),
     ]
-    assert (OTHER, at("10:00:10")) in day.odds_at
+    assert (OTHER, at("10:00:02")) in day.odds_at
     assert summary(partition(tmp_path, 2026, 12))["missing_odds"] == []
 
 
-def test_seconds_config_validation_and_legacy_default(tmp_path):
-    path = tmp_path / "live.toml"
-    text = CONFIG.read_text()
-    key = "odds_window_second = 0"
-    for bad in ("true", "-1", "60", "[30]"):
-        path.write_text(text.replace(key, "odds_window_second = " + bad))
-        with pytest.raises(ValueError, match="window second"):
-            live.Settings.read(path)
-    for bad in ("[0,0]", "[0,20]", "[-1]", "[false]"):
-        path.write_text(text.replace("[0, 1]", bad))
-        with pytest.raises(ValueError):
-            live.Settings.read(path)
-    legacy = text.replace(key, "odds_seconds_last_5_minutes = [10, 40]").replace(
-        "odds_minutes_after = [0, 1]", ""
-    )
-    path.write_text(legacy)
-    day = Day({RID: time(10)}, "09:59:00")
-    day.run(tmp_path, live.Settings.read(path))
-    assert [t for _, t in day.odds_at] == [at("09:59:10"), at("09:59:40"), at("10:20")]
-    assert len(read_history(history_path(tmp_path, RID))) == 2
-    for bad in ("[]", "[true]", "[-1]", "[60]", "[10, 10]", "[40, 10]", "5"):
-        path.write_text(legacy.replace("[10, 40]", bad))
-        with pytest.raises(ValueError, match="odds seconds"):
-            live.Settings.read(path)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "updates = []",
+        "other = true",
+        "[[updates]]",
+        "updates = [1]",
+        '[[updates]]\noffset_minutes = 0\nfetch = ["odds"]',
+        *[
+            f"[[updates]]\noffset_minutes = {n}\nfetch = {what}\npublish = {send}"
+            for n, what, send in [
+                ("true", '["entry"]', "false"),
+                ("-1440", '["odds"]', "false"),
+                ("1440", '["result"]', "false"),
+                ("-2.5", '["entry"]', "false"),
+                ("0", '["entry"]', "false"),
+                ("-1", '["result"]', "false"),
+                ("0", '["result"]', "false"),
+                ("-1", '["other"]', "false"),
+                ("-1", '["odds", "odds"]', "false"),
+                ("1", "[]", "false"),
+                ("1", '"odds"', "false"),
+                ("1", '["odds"]', "1"),
+            ]
+        ],
+        CONFIG.read_text() + CONFIG.read_text(),
+        CONFIG.read_text() + "extra = 1\n",
+    ],
+)
+def test_invalid_update_config(tmp_path, bad):
+    path = tmp_path / "invalid.toml"
+    path.write_text(bad)
+    with pytest.raises(ValueError):
+        Settings.read(path)
 
 
 def test_failed_first_poll_does_not_block_second(tmp_path):
@@ -627,11 +642,11 @@ def test_observations_never_substitute_for_final_after_change(tmp_path):
     assert summary(partition(tmp_path, 2026, 12))["missing_odds"] == [RID]
 
 
-def test_post_observation_cut_off_at_1700(tmp_path):
+def test_start_inside_minute_and_continue_past_1700(tmp_path):
     day = Day({RID: time(16, 59)}, "16:58:31")
     day.run(tmp_path)
-    assert day.odds_at == [(RID, at("16:59:00"))]
-    assert list(read_history(history_path(tmp_path, RID))) == [(RID, "1659")]
+    assert day.quotes() == ["16:58", "16:59", "17:00", "17:19"]
+    assert day.current == at("17:19")
 
 
 def test_summary_distinguishes_missing_unconfirmed_and_colliding_quotes(
@@ -685,7 +700,9 @@ def test_time_limited_observation_precedes_delayed_settlement(tmp_path):
         return load(kind, rid)
 
     day.load = staggered
-    day.run(tmp_path)
+    day.run(
+        tmp_path, Settings(tuple(u for u in SETTINGS.updates if u.offset_minutes >= 0))
+    )
     assert day.calls[2:6] == [
         ("odds", OTHER, "10:00"),
         ("result", RID, "10:00"),
@@ -694,3 +711,30 @@ def test_time_limited_observation_precedes_delayed_settlement(tmp_path):
     ]
     saved = read_history(history_path(tmp_path, OTHER))
     assert {(OTHER, "1000"), (OTHER, "1001"), (RID, "9999")} <= saved.keys()
+
+
+def test_bundled_schedule_exercises_the_whole_public_config_schema():
+    import tomllib
+    from dataclasses import fields
+
+    with (Path(live.__file__).parent / "defaults.toml").open("rb") as f:
+        example = tomllib.load(f)
+    assert set(example) == {field.name for field in fields(Settings)} == {"updates"}
+    names = {field.name for field in fields(Update)}
+    assert names == {"offset_minutes", "fetch", "publish"}
+    assert all(set(update) == names for update in example["updates"])
+
+
+def test_explicit_configuration_error_never_falls_back_to_default(
+    tmp_path, monkeypatch
+):
+    create = Mock()
+    monkeypatch.setattr(ks, "Client", create)
+    path = tmp_path / "missing.toml"
+    with pytest.raises(FileNotFoundError):
+        live.run(tmp_path, path)
+    path.write_text("undocumented = true")
+    with pytest.raises(ValueError):
+        live.run(tmp_path, path)
+    create.assert_not_called()
+    assert list(tmp_path.iterdir()) == [path]

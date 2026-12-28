@@ -1,0 +1,9 @@
+[[updates]]
+offset_minutes = -30
+fetch = ["entry", "odds"]
+publish = false
+
+[[updates]]
+offset_minutes = 20
+fetch = ["result", "odds"]
+publish = false

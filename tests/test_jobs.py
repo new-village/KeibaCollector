@@ -50,7 +50,7 @@ def test_weekly_jst_cross_year(monkeypatch, client, tmp_path):
     assert summary(partition(tmp_path, 2026, 1))["pending_results"] == [last]
 
 
-def test_weekly_empty_or_unpublished(client, tmp_path):
+def test_weekly_empty_or_unpublished(client, tmp_path, caplog):
     client.race_list.return_value = []
     jobs.weekly(tmp_path)
     client.load.assert_not_called()
@@ -59,6 +59,7 @@ def test_weekly_empty_or_unpublished(client, tmp_path):
     client.load.side_effect = ks.DataNotFoundError("entry", rid, "unavailable")
     jobs.weekly(tmp_path)
     client.load.assert_called_once_with("entry", rid)
+    assert "weekly failures" not in caplog.text
     assert not list(tmp_path.rglob("*.parquet"))
 
 

@@ -8,8 +8,8 @@ cloud() { gcloud --quiet --project="$PROJECT_ID" "$@"; }
 
 if [[ "${LIVE_ONLY:-0}" == 1 ]]; then
   if [[ -z "${LIVE_CRON:-}" ]]; then echo "Set LIVE_CRON." >&2; exit 2; fi
-elif [[ -z "${HISTORY_CRON:-}${ENTRIES_CRON:-}${WEEKLY_CRON:-}${LIVE_CRON:-}" ]]; then
-  echo "Set a schedule, for example ENTRIES_CRON='0 18 * * *'." >&2
+elif [[ -z "${HISTORY_CRON:-}${WEEKLY_CRON:-}${LIVE_CRON:-}" ]]; then
+  echo "Set a schedule, for example WEEKLY_CRON='0 18 * * *'." >&2
   exit 2
 fi
 
@@ -43,7 +43,6 @@ configure_schedule() {
 # Only update jobs for which the operator supplied a schedule.
 if [[ "${LIVE_ONLY:-0}" != 1 ]]; then
   if [[ -n "${HISTORY_CRON:-}" ]]; then configure_schedule history "$HISTORY_CRON"; fi
-  if [[ -n "${ENTRIES_CRON:-}" ]]; then configure_schedule entries "$ENTRIES_CRON"; fi
   if [[ -n "${WEEKLY_CRON:-}" ]]; then configure_schedule weekly "$WEEKLY_CRON"; fi
 fi
 if [[ -n "${LIVE_CRON:-}" ]]; then configure_schedule live "$LIVE_CRON"; fi

@@ -23,6 +23,7 @@ from .storage import MARKETS, SCHEMA
 logger = logging.getLogger(__name__)
 EVENTS = "live/events/v1"
 ROWS = "live/rows/v1"
+UPDATES = "live/updates/v1"
 RETRY = DEFAULT_RETRY.with_timeout(3)
 
 
@@ -123,6 +124,7 @@ def publish(root, bucket, info, row, saved_at):
         raise ValueError("Invalid receipt key")
     name = f"{rid[:8]}/{rid}/{info['event_id']}"
     data = {**info, "saved_at": saved_at, "snapshot": None}
+    data.pop("notify_when", None)
     if row is not None:
         if isinstance(row, tuple):
             row = card_table(*row)
@@ -152,6 +154,33 @@ def publish(root, bucket, info, row, saved_at):
     return data.get("flags", ())
 
 
+def publish_update(root, bucket, pending, info):
+    """One create-only completion record per race, post time and scheduled minute."""
+    required = info.get("notify_when")
+    if not required or info["status"] != "ok":
+        return
+    rid, post, due = info["race_id"], info["post"], info["due_at"]
+    # Do not complete a partial update with events from another run.
+    key = (rid, post, due, info["revision"])
+    ids = pending.setdefault(key, {})
+    ids[info["kind"]] = info["event_id"]
+    if set(ids) != set(required):
+        return
+    pending.pop(key)
+    when = datetime.fromisoformat(due)
+    scheduled = datetime.fromisoformat(post)
+    path = f"{UPDATES}/{rid[:8]}/{rid}/{scheduled:%H%M}-{when:%Y%m%d%H%M}.json"
+    notice = {
+        "version": 1,
+        "race_id": rid,
+        "post": post,
+        "due_at": due,
+        "events": ids,
+        "available_at": datetime.now(JST).isoformat(),
+    }
+    create(root, bucket, path, json.dumps(notice).encode(), "application/json")
+
+
 @contextmanager
 def recording(root, bucket=None):
     """One bounded background queue. Never delay a new request for diagnostics."""
@@ -168,6 +197,7 @@ def recording(root, bucket=None):
 
     def drain():
         failed = 0
+        pending = {}
         flags = Counter()
         while (item := queue.get()) is not None:
             if stop_at is not None and time.monotonic() >= stop_at:
@@ -175,6 +205,8 @@ def recording(root, bucket=None):
                 break
             try:
                 flags.update(publish(root, bucket, *item))
+                if item[2] is not None:
+                    publish_update(root, bucket, pending, item[0])
             except Exception:
                 failed += 1
                 if failed == 1:

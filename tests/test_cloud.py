@@ -38,28 +38,35 @@ def invoke(tmp_path):
 
 def test_default_jobs_and_explicit_schedule(invoke):
     commands = invoke("deploy.sh", "test", JOBS_ONLY="1")
-    assert len(commands) == 2
+    assert len(commands) == 3
     assert "jobs deploy keiba-collector-history " in commands[0]
     assert "--args=--previous-month" in commands[0]
-    assert "jobs deploy keiba-collector-entries " in commands[1]
-    assert "--command=python,-m,keiba_collector,entries" in commands[1]
-    assert all("--set-secrets" not in line for line in commands)
+    assert "jobs deploy keiba-collector-weekly " in commands[1]
+    assert "--command=python,-m,keiba_collector,weekly" in commands[1]
+    assert "jobs deploy keiba-collector-live " in commands[2]
+    assert "--command=python,-m,keiba_collector,live" in commands[2]
+    assert (
+        "--remove-secrets=/etc/keiba/config.toml" in commands[2]
+        and "--config" not in commands[2]
+    )
+    assert "--task-timeout=12h" in commands[2]
+    assert all("--update-secrets" not in line for line in commands)
     assert not invoke("schedule.sh", code=2)
-    commands = invoke("schedule.sh", ENTRIES_CRON="40 12 * * *")
+    commands = invoke("schedule.sh", WEEKLY_CRON="40 12 * * *")
     updates = [line for line in commands if "update http" in line]
     assert len(updates) == 1
-    assert "keiba-collector-entries " in updates[0]
+    assert "keiba-collector-weekly " in updates[0]
     assert "--schedule=40 12 * * * --time-zone=Asia/Tokyo" in updates[0]
 
 
 def test_operator_configuration_is_explicit(invoke):
-    for jobs in ("history live", "history unknown", " "):
+    for jobs in ("history unknown", " "):
         assert not invoke("deploy.sh", "test", COLLECTOR_JOBS=jobs, code=2)
     assert not invoke(
         "deploy.sh", "test", LIVE_ONLY="1", LIVE_CONFIG_SECRET="x:latest", code=2
     )
     commands = invoke("deploy.sh", "test", LIVE_ONLY="1", LIVE_CONFIG_SECRET="demo:3")
     assert len(commands) == 1
-    assert "--set-secrets=/etc/keiba/config.toml=demo:3" in commands[0]
+    assert "--update-secrets=/etc/keiba/config.toml=demo:3" in commands[0]
     assert "--args=--config=/etc/keiba/config.toml" in commands[0]
-    assert not invoke("schedule.sh", LIVE_ONLY="1", ENTRIES_CRON="0 1 * * *", code=2)
+    assert not invoke("schedule.sh", LIVE_ONLY="1", WEEKLY_CRON="0 1 * * *", code=2)

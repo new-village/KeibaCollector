@@ -1,9 +1,44 @@
-# Synthetic clock for scheduler tests. Includes a collision and a day boundary.
-start_time = "08:15"
-end_time = "17:00"
-entry_minutes_before = [47]
-check_minutes_before = [47, 21, 7]
-odds_minutes_before = [75, 21, 7, 2, 1]
-odds_minutes_after = [0, 1]
-odds_window_second = 0
-post_race_delay_minutes = 20
+[[updates]]
+offset_minutes = -75
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -47
+fetch = ["entry"]
+publish = false
+
+[[updates]]
+offset_minutes = -21
+fetch = ["entry", "odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -7
+fetch = ["entry", "odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -2
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -1
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = 0
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = 1
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = 20
+fetch = ["result", "odds"]
+publish = false

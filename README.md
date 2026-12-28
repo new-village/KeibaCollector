@@ -28,18 +28,25 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ## 予想用の出馬表を定期的に更新する
 
-まず1回実行します。日本時間の今日から7日後までに開催されるレースのうち、公開済みの出馬表だけを取得します。
+まず `weekly` を実行します。日本時間の今日から7日後までの公開済み出馬表を、競走馬のプロフィールや過去の成績と一緒に取得します。
 
 ```sh
-.venv/bin/python -m keiba_collector entries
+.venv/bin/python -m keiba_collector weekly
 ```
 
-発走時刻や出走馬は、開催年月ごとの `results.parquet` に保存されます。同じコマンドで最新の出馬表に更新でき、結果を取得済みのレースはそのまま残ります。
+発走時刻や出走馬は、開催年月ごとの `results.parquet` に保存されます。繰り返し実行すると出馬表を更新し、取得済みの結果は残します。
 
-毎日18時に更新するには、`crontab -e` で次の1行を登録します。`/path/to/KeibaCollector` は `pwd` で確認した絶対パスに置き換えてください。実行時刻はパソコンのタイムゾーンに従います。
+開催日にも更新する場合は、朝に `live` を起動します。当日のレースを調べて発走30分前に出馬表を更新し、20分後に結果を取り込みます。最終更新後に終了し、開催がない日はすぐに終了します。[更新時刻の変更方法](docs/live.md)もあります。
+
+```sh
+.venv/bin/python -m keiba_collector live
+```
+
+毎日自動で実行するには、`crontab -e` に必要な行を登録します。下の例はパソコンの時刻で夕方に `weekly`、朝に `live` を起動します。`/path/to/KeibaCollector` は `pwd` で確認した絶対パスに置き換えてください。
 
 ```cron
-0 18 * * * cd /path/to/KeibaCollector && .venv/bin/python -m keiba_collector entries
+0 18 * * * cd /path/to/KeibaCollector && .venv/bin/python -m keiba_collector weekly
+0 8 * * * cd /path/to/KeibaCollector && .venv/bin/python -m keiba_collector live
 ```
 
 ## 関連ガイド

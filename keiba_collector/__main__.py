@@ -70,17 +70,16 @@ def main():
         action="store_true",
         help="登録済みの競走馬のプロフィールと過去走の更新を省く",
     )
-    entries = commands.add_parser(
-        "entries",
-        help="予想用に公開済みの出馬表だけを更新する",
-        description="日本時間の今日から7日後までの出馬表を1回更新します。取得済みの結果は保護します。",
-    )
     weekly = commands.add_parser(
-        "weekly", help="出馬表と競走馬などの関連情報をまとめて更新する"
+        "weekly", help="今日から7日後までの出馬表と競走馬などの関連情報を更新する"
     )
-    live = commands.add_parser("live", help="指定の設定で当日の収集を実行する")
-    mode = live.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--config", type=Path, help="当日収集用のTOMLファイル")
+    live = commands.add_parser(
+        "live",
+        help="当日の発走時刻に合わせて出馬表と結果を更新する",
+        description="日本時間の当日分を取得し、最後の更新で終了します。標準は発走30分前と20分後です。",
+    )
+    mode = live.add_mutually_exclusive_group()
+    mode.add_argument("--config", type=Path, help="更新予定を置き換えるTOMLファイル")
     mode.add_argument(
         "--recover-only", action="store_true", help="未反映のデータの復旧だけを行う"
     )
@@ -93,7 +92,7 @@ def main():
             type=numeric("[0-9]{16}", "a 16-digit race ID"),
         )
     api = commands.add_parser("api", help="保存データを参照するAPIを起動する")
-    for cmd in (history, entries, weekly, live, entry, odds, api):
+    for cmd in (history, weekly, live, entry, odds, api):
         cmd.add_argument(
             "--data-dir",
             type=Path,
@@ -101,9 +100,7 @@ def main():
             help="保存先（環境変数 DATA_DIR または ./data）",
         )
     args = parser.parse_args()
-    if args.command in ("history", "entries", "weekly", "live") and os.getenv(
-        "CLOUD_RUN_JOB"
-    ):
+    if args.command in ("history", "weekly", "live") and os.getenv("CLOUD_RUN_JOB"):
         handler = logging.StreamHandler()
         handler.setFormatter(CloudFormatter())
         logging.basicConfig(level=logging.INFO, handlers=[handler])
@@ -144,8 +141,6 @@ def main():
             quick_load=args.quick_load,
             votes_only=args.votes_only,
         )
-    elif args.command == "entries":
-        jobs.entries(args.data_dir)
     elif args.command == "weekly":
         jobs.weekly(args.data_dir)
     elif args.command == "live":

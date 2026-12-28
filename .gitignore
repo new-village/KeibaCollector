@@ -7,6 +7,7 @@ data/
 _live/
 live/rows/
 live/events/
+live/updates/
 *.parquet
 .env*
 .DS_Store
@@ -18,3 +19,4 @@ api-key.txt
 live.toml
 *.local.toml
 keiba_collector/*.toml
+!keiba_collector/defaults.toml

@@ -5,7 +5,8 @@
 | ジョブ | 用途 | 引数を省略した場合 |
 |---|---|---|
 | `keiba-collector-history` | 学習用の過去データ | 日本時間の前月分 |
-| `keiba-collector-entries` | 予想用の出馬表 | 日本時間の今日から7日後まで |
+| `keiba-collector-weekly` | 予想用の出馬表と競走馬の情報 | 日本時間の今日から7日後まで |
+| `keiba-collector-live` | 当日の出馬表と結果 | 発走30分前、20分後 |
 
 ## 初回のみ
 
@@ -40,7 +41,7 @@ JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"
 次のコマンドはヘルプを表示して終了します。実際に収集するときは `--args=--help` を外します。過去の特定の月だけを取得するには `history` に `--args=2025,06` を指定します。
 
 ```sh
-for job in history entries; do
+for job in history weekly live; do
   gcloud run jobs execute "keiba-collector-$job" --project="$PROJECT_ID" \
     --region=asia-northeast1 --args=--help --wait
 done
@@ -48,10 +49,11 @@ done
 
 ## 定期実行
 
-例では日本時間の毎日18時に出馬表を更新し、毎月3日の午前4時に前月分を取り込みます。必要な行だけを実行してください。
+例では日本時間の毎日18時に出馬表を準備し、翌朝8時に当日の更新を開始します。前月分は毎月3日午前4時に取り込みます。必要な行だけを実行してください。
 
 ```sh
-ENTRIES_CRON='0 18 * * *' ./cloud/schedule.sh
+WEEKLY_CRON='0 18 * * *' ./cloud/schedule.sh
+LIVE_CRON='0 8 * * *' ./cloud/schedule.sh
 HISTORY_CRON='0 4 3 * *' ./cloud/schedule.sh
 gcloud scheduler jobs list --project="$PROJECT_ID" --location=asia-northeast1
 ```
@@ -64,15 +66,30 @@ gcloud scheduler jobs list --project="$PROJECT_ID" --location=asia-northeast1
 - 同じ保存先で収集を重ねないでください。ファイルの世代を照合し、他の実行が先に更新していた場合は上書きを避けます。`Concurrent update` が出たら競合相手の終了後に再実行します。
 - ローカルで `BATCH_BUCKET`、`LIVE_BUCKET`、`STATS_BUCKET` を設定する必要はありません。デプロイ時に実行先のバケットに合わせて設定します。
 
-## 既存の構成を引き継ぐ場合
+## ジョブと設定の変更
 
-従来のジョブ名は引き続き利用できます。`COLLECTOR_JOBS` に空白区切りで対象を指定します。省略時は `history entries` です。既存の `weekly` には `WEEKLY_CRON` を利用できます。単独の `entry` と `odds` には実行時に16桁のレースIDを渡します。
+`COLLECTOR_JOBS` に空白区切りでデプロイ対象を指定できます。省略時は `history weekly live` です。単独の `entry` と `odds` を追加する場合は、実行時に16桁のレースIDを渡します。
 
-`live` を利用する環境では、更新前に手元の設定をリポジトリ外に保管します。ローカルでは `live --config PATH`、Cloud Run では `LIVE_CONFIG_SECRET` に Secret Manager の `名前:数値バージョン` を指定します。実行サービスアカウントに対象のシークレットの読み取り権限が必要です。起動時刻は `LIVE_CRON` で指定します。`LIVE_ONLY=1` は当該ジョブだけを更新します。イメージには環境別の実行計画を含めません。
+`live` の起動時刻は `LIVE_CRON` で指定します。処理は最後の更新後に終了します。Cloud Run のタイムアウトは異常時に備えて12時間です。初回の更新より早く起動し、最後の更新までに余裕を持たせてください。
+
+標準の [更新設定](../docs/live.md) を使う場合、シークレットは不要です。個別のTOMLファイルはリポジトリの外で管理します。Secret Manager に保存し、実行サービスアカウントに読み取り権限を付与した上で、`LIVE_CONFIG_SECRET` に `名前:数値バージョン` を指定してデプロイします。`LIVE_ONLY=1` は当該ジョブだけを更新します。指定を外して再デプロイすると標準設定に戻ります。旧形式のファイルは更新前に移行してください。
 
 処理が中断した場合は `_live/pending/v1/` の一時記録を残してください。次回起動時に未反映分を再処理します。通常の実行が止まっているときは、引数を `--recover-only` に置き換えて復旧だけを実行できます。
 
 個別の[収集記録と復旧](../docs/live.md)は保存先の読み取り権限で確認できます。Cloud Logging では `jsonPayload.failed_items` が部分失敗の件数です。追加記録の品質検査は `jsonPayload.quality_flags`、保存失敗は `jsonPayload.receipt_failures` で確認します。
+
+## 更新完了をPub/Subに送る
+
+必要な場合だけ、[更新設定](../docs/live.md) で通知したい回を `publish = true` にします。配信には Cloud Storage のオブジェクト作成通知を使います。トピックの作成や権限の設定ができるアカウントで、既存の通知と重複しないことを確認してから一度だけ設定します。
+
+```sh
+gcloud storage buckets notifications list "gs://$PROJECT_ID-keiba-collector" --project="$PROJECT_ID"
+gcloud storage buckets notifications create "gs://$PROJECT_ID-keiba-collector" \
+  --project="$PROJECT_ID" --topic=collector-updates --event-types=OBJECT_FINALIZE \
+  --object-prefix=live/updates/v1/ --payload-format=none
+```
+
+購読側はメッセージの属性 `objectId` が示す完了ファイルを自分の保存先から読みます。再配信や順序の入れ替わりがあるので、同じファイル名の通知を重複処理しないでください。これを設定しなくても収集と保存は動作します。
 
 ## REST と MCP のゲートウェイを追加する
 

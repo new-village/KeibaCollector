@@ -486,25 +486,6 @@ def upcoming_ids(client, start, failures):
     return sorted(ids)
 
 
-def entries(root: Path):
-    """Refresh only the published race cards. Do not replace settled races."""
-    failures = CollectionFailures()
-    try:
-        with ks.Client() as client:
-            ids = upcoming_ids(client, today(), failures)
-            store_entities(
-                root,
-                client,
-                "entry",
-                ids,
-                failures=failures,
-                protect_results=True,
-                skip_unpublished=True,
-            )
-    finally:
-        failures.report("entries")
-
-
 def weekly(root: Path):
     start = today()
     failures = CollectionFailures()
@@ -519,6 +500,7 @@ def weekly(root: Path):
                 ids,
                 failures=failures,
                 protect_results=True,
+                skip_unpublished=True,
                 send=send,
             )
             collect_advance_odds(
