@@ -16,6 +16,7 @@ import pyarrow as pa
 from google.api_core.exceptions import PreconditionFailed
 from google.cloud.storage.retry import DEFAULT_RETRY
 
+from . import delivery
 from .ids import JRA
 from .odds import JST, market_times
 from .storage import MARKETS, SCHEMA
@@ -179,6 +180,7 @@ def publish_update(root, bucket, pending, info):
         "available_at": datetime.now(JST).isoformat(),
     }
     create(root, bucket, path, json.dumps(notice).encode(), "application/json")
+    delivery.notify(bucket, path)
 
 
 @contextmanager
