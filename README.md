@@ -23,11 +23,13 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ## 学習用の過去データを集める
 
-2025年6月のレース結果、出走馬ごとの着順、競走馬のプロフィールと過去の成績を集めます。
+2025年6月のレース結果、出走馬ごとの着順、競走馬のプロフィールと過去の成績を集めます。1か月分の収集には **40分〜1時間** ほどかかります。
 
 ```sh
-.venv/bin/python -m keiba_collector history 2025 06
+.venv/bin/python -m keiba_collector history 2025 06 --quick-load
 ```
+
+`--quick-load` を付けると、登録済みの競走馬のプロフィールと過去の成績は再取得しません。
 
 月を省くと年単位で取得できます。対象は日本時間の昨日までです。
 
