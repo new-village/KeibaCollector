@@ -49,10 +49,10 @@ done
 
 ## 定期実行
 
-例では日本時間の毎日18時に出馬表を準備し、翌朝8時に当日の更新を開始します。前月分は毎月3日午前4時に取り込みます。必要な行だけを実行してください。
+例では日本時間の毎週金曜18時に出馬表を準備し、毎朝8時に当日の更新を開始します。前月分は毎月3日午前4時に取り込みます。必要な行だけを実行してください。
 
 ```sh
-WEEKLY_CRON='0 18 * * *' ./cloud/schedule.sh
+WEEKLY_CRON='0 18 * * FRI' ./cloud/schedule.sh
 LIVE_CRON='0 8 * * *' ./cloud/schedule.sh
 HISTORY_CRON='0 4 3 * *' ./cloud/schedule.sh
 gcloud scheduler jobs list --project="$PROJECT_ID" --location=asia-northeast1
