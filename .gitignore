@@ -11,3 +11,8 @@ _live/
 gha-creds-*.json
 
 api-key.txt
+
+# Local run settings
+live.toml
+*.local.toml
+keiba_collector/*.toml

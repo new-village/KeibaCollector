@@ -29,23 +29,33 @@ def numeric(pattern, label):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="keiba-collector")
+    parser = argparse.ArgumentParser(
+        prog="python -m keiba_collector",
+        description="JRAの過去のレース結果や公開済みの出馬表をParquetに保存します。",
+    )
     commands = parser.add_subparsers(required=True, dest="command")
     history = commands.add_parser(
-        "history", help="Collect results, odds, votes, then horses"
+        "history",
+        help="学習用に過去のレース結果と競走馬の情報を集める",
+        description="日本時間の昨日までのレースが対象です。例　history 2025 06",
     )
     period = history.add_mutually_exclusive_group(required=True)
     period.add_argument(
-        "year", nargs="?", metavar="YYYY", type=numeric("[1-9][0-9]{3}", "YYYY")
+        "year",
+        nargs="?",
+        metavar="YYYY",
+        type=numeric("[1-9][0-9]{3}", "YYYY"),
+        help="開催年（4桁）",
     )
     period.add_argument(
         "--previous-month",
         action="store_true",
-        help="Collect the previous calendar month in Japan",
+        help="日本時間の前月分を取得する",
     )
     history.add_argument(
         "month",
         metavar="MM",
+        help="開催月（1〜12）。省略時は年単位",
         nargs="?",
         type=numeric("0?[1-9]|1[0-2]", "1-12 or 01-12"),
     )
@@ -53,42 +63,45 @@ def main():
     mode.add_argument(
         "--votes-only",
         action="store_true",
-        help="Collect only missing final ticket reports for saved results in the past 60 days",
+        help="過去60日間の結果取得済みレースで、未取得の確定発売票数だけを補う",
     )
     mode.add_argument(
         "--quick-load",
         action="store_true",
-        help="Skip horse profiles and history for horse IDs already in horses/data.parquet",
+        help="登録済みの競走馬のプロフィールと過去走の更新を省く",
+    )
+    entries = commands.add_parser(
+        "entries",
+        help="予想用に公開済みの出馬表だけを更新する",
+        description="日本時間の今日から7日後までの出馬表を1回更新します。取得済みの結果は保護します。",
     )
     weekly = commands.add_parser(
-        "weekly", help="Collect published entries and horses through JST today + 7 days"
+        "weekly", help="出馬表と競走馬などの関連情報をまとめて更新する"
     )
-    live = commands.add_parser(
-        "live", help="Collect today's entries, odds and results (JST)"
+    live = commands.add_parser("live", help="指定の設定で当日の収集を実行する")
+    mode = live.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config", type=Path, help="当日収集用のTOMLファイル")
+    mode.add_argument(
+        "--recover-only", action="store_true", help="未反映のデータの復旧だけを行う"
     )
-    live.add_argument(
-        "--config", type=Path, default=Path(__file__).with_name("live.toml")
-    )
-    live.add_argument(
-        "--recover-only",
-        action="store_true",
-        help="Replay pending live observations without contacting JRA",
-    )
-    entry = commands.add_parser("entry", help="Update one race card")
-    odds = commands.add_parser("odds", help="Save one odds snapshot")
+    entry = commands.add_parser("entry", help="指定した1レースの出馬表を更新する")
+    odds = commands.add_parser("odds", help="指定した1レースのオッズを取得する")
     for cmd in (entry, odds):
         cmd.add_argument(
             "race_id",
             metavar="RACE_ID",
             type=numeric("[0-9]{16}", "a 16-digit race ID"),
         )
-    api = commands.add_parser("api", help="Serve collection summaries")
-    for cmd in (history, weekly, live, entry, odds, api):
+    api = commands.add_parser("api", help="保存データを参照するAPIを起動する")
+    for cmd in (history, entries, weekly, live, entry, odds, api):
         cmd.add_argument(
-            "--data-dir", type=Path, default=os.getenv("DATA_DIR", "./data")
+            "--data-dir",
+            type=Path,
+            default=os.getenv("DATA_DIR", "./data"),
+            help="保存先（環境変数 DATA_DIR または ./data）",
         )
     args = parser.parse_args()
-    if args.command in ("history", "weekly") and os.getenv("CLOUD_RUN_JOB"):
+    if args.command in ("history", "entries", "weekly") and os.getenv("CLOUD_RUN_JOB"):
         handler = logging.StreamHandler()
         handler.setFormatter(CloudFormatter())
         logging.basicConfig(level=logging.INFO, handlers=[handler])
@@ -106,7 +119,7 @@ def main():
             bucket = storage.Client().bucket(name)
         uvicorn.run(
             create_app(args.data_dir, bucket=bucket),
-            host="0.0.0.0",
+            host="0.0.0.0" if os.getenv("K_SERVICE") else "127.0.0.1",
             port=int(os.getenv("PORT", "8080")),
         )
         return
@@ -129,6 +142,8 @@ def main():
             quick_load=args.quick_load,
             votes_only=args.votes_only,
         )
+    elif args.command == "entries":
+        jobs.entries(args.data_dir)
     elif args.command == "weekly":
         jobs.weekly(args.data_dir)
     elif args.command == "live":
