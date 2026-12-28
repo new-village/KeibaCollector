@@ -10,17 +10,14 @@ cloud() { gcloud --project="$PROJECT_ID" --quiet "$@"; }
 number=$(cloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
 cloud artifacts repositories create "$name" --repository-format=docker --location="$region"
 cloud storage buckets create "$bucket" --location="$region" --uniform-bucket-level-access --public-access-prevention
-for kind in job api; do
-  sa="$name-$kind"
-  cloud iam service-accounts create "$sa" --display-name="KeibaCollector $kind"
-  role=roles/storage.objectViewer
-  if [[ "$kind" == job ]]; then role=roles/storage.objectUser; fi
-  for delay in 2 4 8 16 32; do
-    if cloud storage buckets add-iam-policy-binding "$bucket" \
-    --member="serviceAccount:$sa@$PROJECT_ID.iam.gserviceaccount.com" --role="$role" >/dev/null; then break; fi
-    if [[ $delay == 32 ]]; then exit 1; fi
-    sleep "$delay"
-  done
+sa="$name-job"
+cloud iam service-accounts create "$sa" --display-name="KeibaCollector job"
+for delay in 2 4 8 16 32; do
+  if cloud storage buckets add-iam-policy-binding "$bucket" \
+    --member="serviceAccount:$sa@$PROJECT_ID.iam.gserviceaccount.com" \
+    --role=roles/storage.objectUser >/dev/null; then break; fi
+  if [[ $delay == 32 ]]; then exit 1; fi
+  sleep "$delay"
 done
 cloud iam workload-identity-pools create "$name" --location=global
 cloud iam workload-identity-pools providers create-oidc github --location=global \

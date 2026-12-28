@@ -50,11 +50,3 @@ for job in "${jobs[@]}"; do
     --set-env-vars="$env_vars" --add-volume="$volume" --command="python,-m,keiba_collector,$job" \
     --args="$args" "${extra[@]}" --tasks=1 --parallelism=1 --task-timeout="$timeout" --max-retries=0 --memory=2Gi --cpu=1
 done
-
-if [[ "${JOBS_ONLY:-0}" == 1 || "${LIVE_ONLY:-0}" == 1 ]]; then
-  exit 0
-fi
-gcloud run deploy "$name-api" "${common[@]}" \
-  --service-account="$name-api@$PROJECT_ID.iam.gserviceaccount.com" \
-  --set-env-vars="DATA_DIR=/data,STATS_BUCKET=$PROJECT_ID-$name" --add-volume="$volume,readonly=true" --args=api --execution-environment=gen2 \
-  --no-allow-unauthenticated --invoker-iam-check --min=0 --max=2 --memory=512Mi

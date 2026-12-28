@@ -31,10 +31,10 @@ gcloud services enable --project="$PROJECT_ID" run.googleapis.com artifactregist
 
 ```sh
 export PROJECT_ID="$(gcloud config get-value project)"
-JOBS_ONLY=1 ./cloud/deploy.sh "$(git rev-parse HEAD)"
+./cloud/deploy.sh "$(git rev-parse HEAD)"
 ```
 
-`JOBS_ONLY=1` を外すと IAM 認証が必要な[参照API](../docs/api.md)も更新します。ジョブには保存先 `gs://$PROJECT_ID-keiba-collector` への読み書き権限、APIには読み取り権限を与えます。データは `/data` にマウントします。
+ジョブは `gs://$PROJECT_ID-keiba-collector` を `/data` にマウントして読み書きします。この手順は収集ジョブだけを更新します。以前のバージョンで作成した Cloud Run サービスは自動では削除されません。
 
 ## 動作確認
 
@@ -64,7 +64,7 @@ gcloud scheduler jobs list --project="$PROJECT_ID" --location=asia-northeast1
 
 - Scheduler の成功は起動要求が受理されたことを示します。収集の結果は Cloud Run の実行履歴と Cloud Logging で確認します。部分的な取得失敗は正常終了時にも `severity=ERROR` に記録されます。
 - 同じ保存先で収集を重ねないでください。ファイルの世代を照合し、他の実行が先に更新していた場合は上書きを避けます。`Concurrent update` が出たら競合相手の終了後に再実行します。
-- ローカルで `BATCH_BUCKET`、`LIVE_BUCKET`、`STATS_BUCKET` を設定する必要はありません。デプロイ時に実行先のバケットに合わせて設定します。
+- ローカルで `BATCH_BUCKET`、`LIVE_BUCKET` を設定する必要はありません。デプロイ時に実行先のバケットに合わせて設定します。
 
 ## ジョブと設定の変更
 
@@ -90,24 +90,3 @@ gcloud storage buckets notifications create "gs://$PROJECT_ID-keiba-collector" \
 ```
 
 購読側はメッセージの属性 `objectId` が示す完了ファイルを自分の保存先から読みます。再配信や順序の入れ替わりがあるので、同じファイル名の通知を重複処理しないでください。これを設定しなくても収集と保存は動作します。
-
-## REST と MCP のゲートウェイを追加する
-
-`keiba-collector-gateway` は読み取り専用の REST と MCP（Streamable HTTP）を提供します。MCP クライアントにはゲートウェイの URL に `/mcp` を付けて設定し、キーは認証情報の専用入力欄に保存します。通常のチャット、URL、ソースコードには入れないでください。
-
-- `X-API-Key: <キー>` を指定します。Bearer 形式のみ対応のクライアントでは `Authorization: Bearer <キー>` を使えます。どちらか片方だけを送ってください。
-- MCP のツールは `statistics`、`vote_statistics`、`votes`、`list_races`、`race_detail`、`live_snapshots`、`quality`、`storage`、`schema` です。同じホストの [REST API](../docs/api.md) と `/openapi.json` にもキーが必要です。
-- ゲートウェイはリクエストごとにキーを検証します。内部 API は引き続き IAM 認証を必須とし、ゲートウェイのサービスアカウントで GET のみを送ります。クライアントのキーは転送しません。
-
-### 構築とキーの交換
-
-1. `PROJECT_ID` を設定します。Secret Manager の `keiba-collector-api-key` に、暗号学的な乱数32バイト以上から生成した URL セーフな文字列を保存します。初回は以下のように作成できます。
-
-```bash
-python3 -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(32))' | \
-  gcloud secrets create keiba-collector-api-key --project="$PROJECT_ID" --replication-policy=automatic --data-file=-
-```
-
-2. 専用サービスアカウント `keiba-collector-gateway` に、このシークレットの `roles/secretmanager.secretAccessor` と参照 API サービス上の `roles/run.invoker` を付与します。収集バケットやジョブへの権限は不要です。
-3. GitHub Actions がイメージを登録した後、`SECRET_VERSION=1 ./cloud/deploy-gateway.sh "$(git rev-parse HEAD)"` でゲートウェイだけを更新します。キーは起動時にマウントされたファイルから読み取ります。
-4. キーに自動の有効期限はありません。交換する際はシークレットに新しいバージョンを追加し、`SECRET_VERSION` にその番号を指定して再デプロイします。接続先のキーも更新し、新版の疎通確認後に旧バージョンを無効化してください。

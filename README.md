@@ -1,6 +1,8 @@
 # KeibaCollector
 
-JRAのレース結果と出馬表を収集して、Pythonで読めるParquetファイルに保存します。
+KeibaCollector は、[KeibaScraper](https://github.com/new-village/KeibaScraper) をバッチ実行するためのツールです。
+学習用にJRAの過去の出走履歴を一括取得できます。予想用には出馬表や発走直前のデータを定期的に取得できます。
+取得したデータは、Pythonで読み込めるParquetファイルに保存します。
 
 | やりたいこと | 使うコマンド |
 |---|---|
@@ -63,6 +65,6 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ## 関連ガイド
 
-[当日の更新時刻を変える](docs/live.md) · [収集状況をAPIで確認する](docs/api.md) · [Google Cloudで定期実行する](cloud/README.md) · [設計方針](docs/architecture.md)
+[当日の更新時刻を変える](docs/live.md) · [保存したデータを読む](docs/data.md) · [Google Cloudで定期実行する](cloud/README.md) · [設計方針](docs/architecture.md)
 
-収集には [KeibaScraper](https://github.com/new-village/KeibaScraper) を使用します。JRAの利用条件を確認し、同じ保存先で複数の収集を同時に実行しないでください。
+JRAの利用条件を確認し、同じ保存先で複数の収集を同時に実行しないでください。

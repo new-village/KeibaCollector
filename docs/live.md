@@ -47,11 +47,22 @@ publish = false
 
 ## レースごとの確認
 
-`GET /live/{race_id}` に16桁のJRAレースIDを指定します。MCPでは `live_snapshots` に同じ引数を渡します。保存先の読み取り権限のある環境だけで利用してください。
+保存済みの記録から、レースごとの更新予定と実績を確認できます。保存先と16桁のJRAレースIDを指定します。
 
-- `slots` は予定と処理状況、`events` は個別の取得記録です。未掲載、出走取消、取得失敗、予定変更を区別します。記録のない枠は、期限までは `pending`、期限後は `unrecorded` と表示します。
-- `flags` は頭数の不一致など、内容を確認するための目印です。記録の読み取りに失敗した件数は `unreadable_events` に表示します。
-- 保存版は `event_id` で指定します。券種別の明細には `bet_type` も指定します。明細は `offset` と `limit` で区切れます。既定は50件、上限は500件です。
+```python
+from pathlib import Path
+from keiba_collector.live_view import timeline
+
+report = timeline(Path("data"), "2026110106050401")
+if report is None:
+    print("収集記録がありません")
+else:
+    for slot in report["slots"]:
+        print(slot["due_at"], slot["kind"], slot["status"])
+```
+
+- `slots` は更新予定と処理状況です。記録のない枠は期限までは `pending`、期限後は `unrecorded` になります。
+- `events` は個別の取得記録です。`flags` に頭数の不一致など、確認が必要な項目を記録します。読み取れなかった記録の件数は `unreadable_events` で確認できます。
 
 ## 書き込みの中断
 

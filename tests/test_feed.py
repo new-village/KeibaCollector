@@ -4,19 +4,18 @@ from datetime import time
 from unittest.mock import Mock
 
 import keibascraper as ks
+import pyarrow as pa
 import pytest
-from fastapi.testclient import TestClient
 from google.api_core.exceptions import PreconditionFailed
 from test_live import OTHER, RID, Day, at
 from test_live_writer import quote
 
 from keiba_collector import feed, live, live_view, live_writer
-from keiba_collector.api import create_app
 from keiba_collector.odds import history_path, read_history
 from keiba_collector.storage import partition, summary
 
 
-def test_mixed_final_and_immutable_version_api(tmp_path):
+def test_mixed_final_and_immutable_versions(tmp_path):
     day = Day({RID: time(10)})
     load = day.load
 
@@ -41,33 +40,25 @@ def test_mixed_final_and_immutable_version_api(tmp_path):
     assert (RID, "9999") not in daily and (RID, "1020") in daily
     assert summary(partition(tmp_path, 2026, 12))["missing_odds"] == [RID]
 
-    with TestClient(create_app(tmp_path)) as api:
-        path = "/live/" + RID
-        result = api.get(path).json()
-        assert len(result["slots"]) == 12
-        by_kind = {e["kind"]: e for e in result["events"]}
-        final = by_kind["post_odds"]
-        assert final["status"] == "unconfirmed" and final["stored_key"] == "1020"
-        assert set(final["flags"]) == {"mixed_times", "stale:trifecta"}
-        assert final["market_times"] == {"win": "10:00", "trifecta": "09:30"}
-        assert "bracket" in final["empty_markets"]
-        assert final["saved_at"] <= final["available_at"]
-        assert by_kind["observation"]["stored_key"] == "1001"
-        entry = by_kind["entry"]
-        assert set(entry["flags"]) == {"head_count", "unnumbered"}
-        # Result publication must not rewrite the input version.
-        card = api.get(path, params={"event_id": entry["event_id"]}).json()["card"]
-        assert card["runners"][0]["rank"] is None and card["payouts"] is None
-        event_id = final["event_id"]
-        odds = api.get(
-            path, params={"event_id": event_id, "bet_type": "trifecta"}
-        ).json()
-        assert odds["total"] == 1 and odds["items"][0]["odds"] == 14.2
-        assert api.get(path, params={"event_id": event_id}).status_code == 422
-        assert api.get(path, params={"event_id": "../hidden"}).status_code == 422
-        assert api.get(path, params={"event_id": "0" * 32}).status_code == 404
-        assert api.get(path, params={"limit": 501}).status_code == 422
-        assert api.get("/live/" + OTHER).status_code == 404
+    result = live_view.timeline(tmp_path, RID)
+    assert len(result["slots"]) == 12
+    by_kind = {e["kind"]: e for e in result["events"]}
+    final = by_kind["post_odds"]
+    assert final["status"] == "unconfirmed" and final["stored_key"] == "1020"
+    assert set(final["flags"]) == {"mixed_times", "stale:trifecta"}
+    assert final["market_times"] == {"win": "10:00", "trifecta": "09:30"}
+    assert "bracket" in final["empty_markets"]
+    assert final["saved_at"] <= final["available_at"]
+    assert by_kind["observation"]["stored_key"] == "1001"
+    entry = by_kind["entry"]
+    assert set(entry["flags"]) == {"head_count", "unnumbered"}
+    # Result publication must not rewrite the input version.
+    card = pa.ipc.open_file(tmp_path / entry["snapshot"]).read_all().to_pylist()[0]
+    assert card["runners"][0]["rank"] is None and card["payouts"] is None
+    odds = pa.ipc.open_file(tmp_path / final["snapshot"]).read_all()
+    trifecta = odds["trifecta"][0].as_py()
+    assert len(trifecta) == 1 and trifecta[0]["odds"] == 14.2
+    assert live_view.timeline(tmp_path, OTHER) is None
 
 
 @pytest.mark.parametrize("adaptive", [True, False])
@@ -220,8 +211,8 @@ def test_unmatched_previous_runner_is_visible_but_the_original_card_is_intact(tm
     assert entry["head_count"] == entry["runners"] == 1
     assert entry["merged_runners"] == 2 and entry["merged_unnumbered"] == 1
     assert entry["flags"] == ["extra_merged_runners"]
-    saved = live_view.detail(tmp_path, RID, entry["event_id"], None, 0, 1)
-    assert len(saved["card"]["runners"]) == 1
+    saved = pa.ipc.open_file(tmp_path / entry["snapshot"]).read_all()
+    assert len(saved["runners"][0]) == 1
 
 
 def test_wrong_response_and_damaged_index_are_local_to_one_observation(tmp_path):
@@ -247,4 +238,3 @@ def test_wrong_response_and_damaged_index_are_local_to_one_observation(tmp_path)
     assert [e["reason"] for e in result["events"] if e["status"] == "failed"] == [
         "InvalidOdds"
     ]
-    assert live_view.detail(tmp_path, RID, bad.stem, None, 0, 1) is None

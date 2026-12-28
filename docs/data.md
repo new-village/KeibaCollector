@@ -31,7 +31,7 @@ for race in races.to_pylist():
 
 ## 開催日の出馬表を確認する
 
-`weekly` または当日の `live` で出馬表を取得した後、確認したい開催日を指定します。APIサーバーを起動せず、保存済みのレースを読み込む例です。
+`weekly` または当日の `live` で出馬表を取得した後、確認したい開催日を指定します。月別のファイルから、結果を取り込む前のレースだけを読み込みます。
 
 ```python
 import pyarrow.parquet as pq
@@ -63,4 +63,4 @@ for race in races.to_pylist():
 - `history` と `weekly` は通信や解析に失敗した場合に他の対象の処理を続け、最後に失敗の一覧を出力します。終了コードだけで全件取得とは判断できません。失敗した期間は同じコマンドで再実行できます。
 - 開催日には [live](live.md) が当日の出馬表と結果を更新します。結果が未掲載の場合は後日 `history` で補完します。
 
-[取り込み規則](merge-rules.md) · [収集状況の確認](api.md) · [設計方針](architecture.md)
+[取り込み規則](merge-rules.md) · [当日の更新状況を確認する](live.md#レースごとの確認) · [設計方針](architecture.md)

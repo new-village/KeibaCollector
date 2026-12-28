@@ -1,13 +1,10 @@
-"""Read-only race timeline and bounded one-version projections."""
+"""Reconcile saved receipts with the planned updates for a race."""
 
 import json
 from datetime import datetime
 
-import pyarrow as pa
-
-from .feed import EVENTS, ROWS
+from .feed import EVENTS
 from .odds import JST
-from .storage import MARKETS
 
 
 def timeline(root, rid, *, now=None):
@@ -76,36 +73,4 @@ def timeline(root, rid, *, now=None):
         "slots": sorted(slots.values(), key=lambda s: s["due_at"]),
         "events": events,
         "unreadable_events": unreadable,
-    }
-
-
-def detail(root, rid, event_id, bet_type, offset, limit):
-    key = f"{rid[:8]}/{rid}/{event_id}"
-    try:
-        info = json.loads((root / EVENTS / (key + ".json")).read_bytes())
-        ref = f"{ROWS}/{key}.arrow"
-        if (
-            not isinstance(info, dict)
-            or info.get("snapshot") != ref
-            or info.get("race_id") != rid
-            or info.get("event_id") != event_id
-        ):
-            return None
-        table = pa.ipc.open_file(str(root / ref)).read_all()
-        if table.num_rows != 1 or table["race_id"][0].as_py() != rid:
-            return None
-    except (FileNotFoundError, ValueError, KeyError, pa.ArrowException):
-        return None
-    if "runners" in table.schema.names:
-        row = table.drop(["odds"]).to_pylist()[0]
-        return {"event": info, "card": row}
-    if bet_type not in MARKETS:
-        raise ValueError("bet_type required for odds")
-    market = table[bet_type][0]
-    values = market.values if market.is_valid else pa.array([])
-    return {
-        "event": info,
-        "bet_type": bet_type,
-        "total": len(values),
-        "items": values.slice(offset, limit).to_pylist(),
     }

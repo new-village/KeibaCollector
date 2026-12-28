@@ -6,11 +6,9 @@ import keibascraper as ks
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from fastapi.testclient import TestClient
 
 from keiba_collector import jobs, live_writer, votes
 from keiba_collector.__main__ import main
-from keiba_collector.api import create_app
 from keiba_collector.storage import MARKETS, SCHEMA, partition, publish, read_rows
 
 RID = "2026122007040601"
@@ -144,37 +142,26 @@ def test_reject_corrupt_market(bad):
         votes.market_rows(RID, data)
 
 
-def test_votes_api_and_refunds(tmp_path):
+def test_saved_votes_preserve_market_totals_and_refunds(tmp_path):
     records(tmp_path, [RID, OTHER])
     client = Mock()
     client.load.side_effect = [sample(RID), sample(OTHER)]
     votes.collect_votes(client, tmp_path, 2026, 12, DAY, jobs.CollectionFailures())
-    with TestClient(create_app(tmp_path)) as api:
-        for d in (
-            api.get("/stats").json(),
-            *[api.get("/stats/" + x).json()[0] for x in ("yearly", "monthly", "daily")],
-        ):
-            assert d["vote_races"] == 2 and d["vote_selections"] == 56
-            assert d["total_votes"] == 140 and d["refunded_votes"] == 28
-            assert d["vote_amount_yen"] == 14000
-        assert api.get("/stats/votes?month=12").status_code == 422
-        assert api.get("/stats/votes?year=2026").json()["win"]["total_votes"] == 20
-        assert api.get("/stats/storage").json()["datasets"]["votes"]["files"] == 1
-        assert api.get("/schema").json()["votes"]["key"] == ["race_id", "bet_type"]
-        path = "/votes/" + RID
-        d = api.get(path + "?bet_type=win&limit=2").json()
-        assert d["total"] == 4 and d["next_offset"] == 2 and len(d["markets"]) == 7
-        assert [r["votes"] for r in d["tickets"]] == [10, 0]
-        d = api.get(path + "?bet_type=win&limit=2&offset=2").json()
-        assert d["next_offset"] is None and d["tickets"][0]["refunded"]
-        assert d["tickets"][1]["votes"] is None
-        assert api.get(path + "?winners_only=true").json()["total"] == 7
-        assert not api.get(path + "?limit=0").json()["tickets"]
-        assert api.get(path + "?bet_type=bracket").json()["total"] == 0
-        assert api.get(path + "?bet_type=invalid").status_code == 422
-        assert api.get(path + "?limit=501").status_code == 422
-        assert api.get("/votes/2026023007040601").status_code == 422
-        assert api.get("/votes/2026122007040611").status_code == 404
+    rows = votes.read_votes(votes.vote_path(tmp_path, RID)).to_pylist()
+    assert {(r["race_id"], r["bet_type"]) for r in rows} == {
+        (rid, market)
+        for rid in (RID, OTHER)
+        for market in MARKETS
+        if market != "bracket"
+    }
+    assert sum(r["selections"] for r in rows) == 56
+    assert sum(r["total_votes"] for r in rows) == 140
+    assert sum(r["refunded_votes"] for r in rows) == 28
+    for row in rows:
+        tickets = row["tickets"]
+        assert [t["votes"] for t in tickets] == [10, 0, 2, None]
+        assert [t["amount_yen"] for t in tickets] == [1000, 0, 200, None]
+        assert tickets[0]["is_winner"] and tickets[2]["refunded"]
 
 
 def test_v40_read_replay_and_write_without_data_loss(tmp_path):
@@ -200,10 +187,13 @@ def test_v40_read_replay_and_write_without_data_loss(tmp_path):
     )
     path = partition(tmp_path, 2026, 12)
     publish(path, [old], {"closed": False, "missing": [], "missing_odds": []})
-    with TestClient(create_app(tmp_path)) as api:
-        d = api.get("/races/" + RID).json()
-        assert d["race"]["incidents"] is None
-        assert d["runners"][0]["blinkers"] is d["runners"][0]["training_center"] is None
+    saved = read_rows(path)[RID].to_pylist()[0]
+    assert saved["incidents"] is None
+    assert (
+        saved["runners"][0]["blinkers"]
+        is saved["runners"][0]["training_center"]
+        is None
+    )
     jobs.save_races(
         tmp_path,
         {

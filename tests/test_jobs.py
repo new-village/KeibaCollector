@@ -108,6 +108,8 @@ def test_history_preserves_complete_and_adds_other_starts(
     "args",
     [
         ["collect"],
+        ["api", "--help"],
+        ["mcp", "--help"],
         ["ingest", "entry", RID],
         ["history"],
         ["history", "--previous-month", "2025"],

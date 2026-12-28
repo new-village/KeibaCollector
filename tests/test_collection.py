@@ -7,12 +7,10 @@ import keibascraper as ks
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
-from fastapi.testclient import TestClient
 
 from keiba_collector import jobs as batch
 from keiba_collector.__main__ import CloudFormatter
-from keiba_collector.api import create_app
-from keiba_collector.storage import partition, summary
+from keiba_collector.storage import partition, read_rows, summary
 
 
 class Fake:
@@ -80,7 +78,7 @@ def client(monkeypatch):
     return fake
 
 
-def test_years_and_api(tmp_path, client):
+def test_multi_year_history_is_idempotent(tmp_path, client):
     for year in (2024, 2025, 2024, 2025):
         client.events.clear()
         batch.history(tmp_path, year)
@@ -100,10 +98,7 @@ def test_years_and_api(tmp_path, client):
     assert row["runners"][0]["horse_id"] == "0000000001"
     assert row["odds"]["trifecta"][0]["numbers"] == [1, 2, 3]
     assert row["payouts"][0]["numbers"] == [1]
-    with TestClient(create_app(tmp_path)) as api:
-        assert api.get("/health").status_code == 200
-        assert api.get("/results/2023").status_code == 404
-        assert api.get("/stats?year=2024").json()["races"] == 24
+    assert table["year"].to_pylist().count(2024) == 24
 
 
 def test_cutoff(tmp_path, client):
@@ -292,36 +287,13 @@ def test_synthetic_history_does_not_reopen_or_expand_a_month(
     info = summary(partition(tmp_path, 2025, 6))
     assert info["closed"]
     assert info["pending_results"] == info["missing"] == info["missing_odds"] == []
-    with TestClient(create_app(tmp_path)) as api:
-        report = api.get("/stats/yearly").json()[0]
-        month = api.get("/stats/monthly?year=2025").json()[0]
-        assert month["closed"] and month["before"] == "2026-03-01"
-        for counts in [
-            report,
-            info,
-            api.get("/stats").json(),
-            month,
-        ]:
-            assert (
-                counts["races"],
-                counts["jra_races"],
-                counts["synthetic_races"],
-            ) == (4, 2, 2)
-        day = api.get("/stats/daily").json()[1]
-        assert day["synthetic_races"] == 1 and day["jra_races"] == 0
-        assert day["odds"] == day["results"] == day["odds_races"] == 0
-        assert api.get("/stats").json()["runners"] == 6
-        quality = api.get("/quality").json()
-        for metric in ("results", "odds"):
-            assert quality[metric]["expected"] == 2
-            assert quality[metric]["coverage_pct"] == 100
-        assert not any(quality["duplicates"].values())
-        cards = api.get("/races?date=2025-06-02").json()
-        assert cards["count"] == 1
-        assert not cards["races"][0]["has_result"]
-        detail = api.get(f"/races/{other}").json()
-        assert not detail["has_result"]
-        assert [(r["horse_id"], r["rank"]) for r in detail["runners"]] == list(
+    assert info["before"] == "2026-03-01"
+    assert (info["races"], info["jra_races"], info["synthetic_races"]) == (4, 2, 2)
+    rows = read_rows(partition(tmp_path, 2025, 6))
+    assert sum(len(row["runners"][0]) for row in rows.values()) == 6
+    for key in (rid, other):
+        runners = rows[key]["runners"][0].as_py()
+        assert [(r["horse_id"], r["rank"]) for r in runners] == list(
             zip(horse_ids, [1, 2])
         )
 
@@ -389,10 +361,6 @@ def test_confirmed_cancellations_never_requested_or_retried(
     batch.history(tmp_path, 2026, 2, quick_load=True)
     assert path.read_bytes() == before
     assert client.calls == [real]
-    with TestClient(create_app(tmp_path)) as api:
-        report = api.get("/quality").json()
-        assert report["results"]["missing"] == 0
-        assert report["cancelled"]["ids"] == cancelled
 
 
 def test_history_preserves_today_and_still_detects_lost_past_results(
