@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 EVENTS = "live/events/v1"
 ROWS = "live/rows/v1"
 UPDATES = "live/updates/v1"
+CALENDAR = "live/calendar/v1"
 RETRY = DEFAULT_RETRY.with_timeout(3)
 
 
@@ -117,6 +118,19 @@ def create(root, bucket, key, raw, mime):
         except FileExistsError:
             if key.endswith(".arrow") and path.read_bytes() != raw:
                 raise
+
+
+def publish_calendar(root, bucket, started, ids):
+    """Record a successful schedule lookup, including an explicitly empty day."""
+    stamp = started.astimezone(JST)
+    key = f"{CALENDAR}/{stamp:%Y%m%d}/{stamp:%H%M%S%f}.json"
+    data = {
+        "version": 1,
+        "day": stamp.date().isoformat(),
+        "started_at": stamp.isoformat(),
+        "race_ids": sorted(ids),
+    }
+    create(root, bucket, key, json.dumps(data).encode(), "application/json")
 
 
 def publish(root, bucket, info, row, saved_at):

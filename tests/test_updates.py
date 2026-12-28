@@ -253,3 +253,39 @@ def test_failed_persistence_never_calls_receiver(monkeypatch, tmp_path):
     with pytest.raises(OSError):
         feed.publish_update(tmp_path, Mock(), {}, event)
     notify.assert_not_called()
+
+
+def test_calendar_distinguishes_empty_days_and_failed_lookup(tmp_path):
+    empty = Day({})
+    empty.run(tmp_path)
+    folder = tmp_path / feed.CALENDAR / "20261213"
+    path = folder / "081500000000.json"
+    assert json.loads(path.read_bytes()) == {
+        "version": 1,
+        "day": "2026-12-13",
+        "started_at": at("08:15").isoformat(),
+        "race_ids": [],
+    }
+    failed = Day({}, start="08:30")
+    failed.race_list.side_effect = RuntimeError("unavailable")
+    with pytest.raises(RuntimeError):
+        failed.run(tmp_path)
+    assert len(list(folder.glob("*.json"))) == 1
+    race_day = Day({RID: time(10), OTHER: time(11)}, start="08:31")
+    race_day.race_list.return_value = [OTHER, RID, RID]
+    race_day.run(tmp_path)
+    assert json.loads((folder / "083100000000.json").read_bytes())["race_ids"] == [
+        RID,
+        OTHER,
+    ]
+    assert json.loads(path.read_bytes())["race_ids"] == []
+
+
+def test_calendar_failure_isolated(tmp_path, monkeypatch, caplog):
+    def offline(*args):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(feed, "publish_calendar", offline)
+    Day({RID: time(10)}).run(tmp_path, publishing())
+    assert len(notices(tmp_path)) == 1
+    assert "Live calendar publication failed" in caplog.text
