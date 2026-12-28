@@ -2,3 +2,5 @@
 !requirements.txt
 !keiba_collector/
 keiba_collector/__pycache__/
+
+**/*.toml

@@ -6,6 +6,13 @@ region=asia-northeast1
 account="keiba-collector-scheduler@$PROJECT_ID.iam.gserviceaccount.com"
 cloud() { gcloud --quiet --project="$PROJECT_ID" "$@"; }
 
+if [[ "${LIVE_ONLY:-0}" == 1 ]]; then
+  if [[ -z "${LIVE_CRON:-}" ]]; then echo "Set LIVE_CRON." >&2; exit 2; fi
+elif [[ -z "${HISTORY_CRON:-}${ENTRIES_CRON:-}${WEEKLY_CRON:-}${LIVE_CRON:-}" ]]; then
+  echo "Set a schedule, for example ENTRIES_CRON='0 18 * * *'." >&2
+  exit 2
+fi
+
 if ! cloud iam service-accounts describe "$account" >/dev/null 2>&1; then
   cloud iam service-accounts create keiba-collector-scheduler \
     --display-name="KeibaCollector scheduled jobs"
@@ -33,19 +40,10 @@ configure_schedule() {
     --oauth-service-account-email="$account" --oauth-token-scope=https://www.googleapis.com/auth/cloud-platform
 }
 
-# Read the same Japan-time start as the image. Run with the project's Python.
-live_cron=$(python3 - "$(dirname "$0")/../keiba_collector/live.toml" <<'PYTHON'
-import sys
-import tomllib
-from datetime import datetime
-
-with open(sys.argv[1], "rb") as config:
-    start = datetime.strptime(tomllib.load(config)["start_time"], "%H:%M")
-print(f"{start.minute} {start.hour} * * *")
-PYTHON
-)
+# Only update jobs for which the operator supplied a schedule.
 if [[ "${LIVE_ONLY:-0}" != 1 ]]; then
-  configure_schedule history '0 0 2 * *'
-  configure_schedule weekly '0 20 * * FRI,SAT'
+  if [[ -n "${HISTORY_CRON:-}" ]]; then configure_schedule history "$HISTORY_CRON"; fi
+  if [[ -n "${ENTRIES_CRON:-}" ]]; then configure_schedule entries "$ENTRIES_CRON"; fi
+  if [[ -n "${WEEKLY_CRON:-}" ]]; then configure_schedule weekly "$WEEKLY_CRON"; fi
 fi
-configure_schedule live "$live_cron"
+if [[ -n "${LIVE_CRON:-}" ]]; then configure_schedule live "$LIVE_CRON"; fi

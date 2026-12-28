@@ -333,6 +333,7 @@ def test_synthetic_ids_never_requested_from_jra(tmp_path, client, monkeypatch):
         (batch.entry, [rid]),
         (batch.odds, [rid]),
         (batch.history, [2025, 6]),
+        (batch.entries, []),
         (batch.weekly, []),
     ]:
         with pytest.raises(ValueError):

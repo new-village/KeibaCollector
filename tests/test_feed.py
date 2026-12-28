@@ -44,7 +44,7 @@ def test_mixed_final_and_immutable_version_api(tmp_path):
     with TestClient(create_app(tmp_path)) as api:
         path = "/live/" + RID
         result = api.get(path).json()
-        assert len(result["slots"]) == 15
+        assert len(result["slots"]) == 12
         by_kind = {e["kind"]: e for e in result["events"]}
         final = by_kind["post_odds"]
         assert final["status"] == "unconfirmed" and final["stored_key"] == "1020"
@@ -72,9 +72,8 @@ def test_mixed_final_and_immutable_version_api(tmp_path):
 
 @pytest.mark.parametrize("adaptive", [True, False])
 def test_timeout_budget_preserves_other_venue(tmp_path, monkeypatch, adaptive):
-    # Same relative schedule as the Dec 27 15:55 checks. Previously 17+34+19
-    # seconds of retries pushed the other venue's odds beyond its deadline.
-    day = Day({RID: time(16, 5), OTHER: time(16, 25)}, start="15:54")
+    # Repeated failures can push a simultaneous request past its deadline.
+    day = Day({RID: time(16, 2), OTHER: time(16, 16)}, start="15:54")
     if not adaptive:
         monkeypatch.setattr(live, "budget", lambda *_: (8, 1))
     day.timeout, day.retries = 8, 1
@@ -105,26 +104,26 @@ def test_timeout_budget_preserves_other_venue(tmp_path, monkeypatch, adaptive):
     assert any(s["kind"] == "odds" and s["status"] == "failed" for s in receipts)
     assert any(s["kind"] == "odds" and s["status"] == "unrecorded" for s in receipts)
     assert live.budget(
-        live.Event(at("15:55"), at("16:05"), RID, "odds", at("15:56")), [], at("15:55")
+        live.Event(at("15:55"), at("16:02"), RID, "odds", at("15:56")), [], at("15:55")
     ) == (8, 1)
 
 
 def test_restart_no_false_backfill_or_slot_duplication(tmp_path):
-    day = Day({RID: time(10)}, start="09:31")
+    day = Day({RID: time(10)}, start="09:40")
     day.run(tmp_path)
     Day({RID: time(10)}, start="10:30").run(tmp_path)
     slots = live_view.timeline(tmp_path, RID, now=at("17:00"))["slots"]
-    assert len(slots) == 15
+    assert len(slots) == 12
     missing = [s for s in slots if s["kind"] == "odds" and s["status"] == "unrecorded"]
     assert len(missing) == 2
     assert all(
-        s["status"] == "ok" for s in slots if s["due_at"] >= at("09:31").isoformat()
+        s["status"] == "ok" for s in slots if s["due_at"] >= at("09:40").isoformat()
     )
 
 
 def test_revised_schedule_and_stopped_observations(tmp_path):
     day = Day({RID: lambda t: time(10) if t < at("09:29") else time(10, 5)})
-    day.exceptions["entry", RID, "09:55"] = ks.DataNotFoundError(
+    day.exceptions["entry", RID, "09:58"] = ks.DataNotFoundError(
         "entry", RID, "stopped"
     )
     day.run(tmp_path)
@@ -142,7 +141,7 @@ def test_failures_in_optional_storage_never_block_primary(
     monkeypatch.setattr(feed, "publish", Mock(side_effect=OSError("unavailable")))
     Day({RID: time(10)}).run(tmp_path)
     assert "Live receipt unavailable" in caplog.text
-    assert len(read_history(history_path(tmp_path, RID))) == 11
+    assert len(read_history(history_path(tmp_path, RID))) == 8
     assert not live_writer.Store(tmp_path).pending()
 
 
@@ -230,7 +229,7 @@ def test_wrong_response_and_damaged_index_are_local_to_one_observation(tmp_path)
     load = day.load
 
     def swapped(kind, rid):
-        if kind == "odds" and rid == RID and day.current == at("09:56"):
+        if kind == "odds" and rid == RID and day.current == at("09:58"):
             return load(kind, OTHER)
         return load(kind, rid)
 
@@ -238,13 +237,13 @@ def test_wrong_response_and_damaged_index_are_local_to_one_observation(tmp_path)
     with pytest.raises(RuntimeError, match="1 failed"):
         day.run(tmp_path)
     daily = read_history(history_path(tmp_path, RID))
-    assert (RID, "0956") not in daily
-    assert (OTHER, "0956") in daily and (RID, "0957") in daily
+    assert (RID, "0958") not in daily
+    assert (OTHER, "0958") in daily and (RID, "0959") in daily
     bad = tmp_path / feed.EVENTS / RID[:8] / RID / ("0" * 32 + ".json")
     bad.write_text("{")
     result = live_view.timeline(tmp_path, RID)
     assert result["unreadable_events"] == 1
-    assert len(result["slots"]) == 15
+    assert len(result["slots"]) == 12
     assert [e["reason"] for e in result["events"] if e["status"] == "failed"] == [
         "InvalidOdds"
     ]

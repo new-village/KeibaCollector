@@ -211,7 +211,7 @@ def create_gateway(base: str, backend: str, key: bytes):
         year: int | None = None,
         month: int | None = None,
     ):
-        """全体・年別・月別・日別の収集件数と鮮度。odds は保存時点数、odds_races は対象レース数。前日・当日時系列・確定別と発売票数も返します。年別は引数なし、月別は年で絞り込み可。"""
+        """レース、出走馬などの収集件数と最新の開催日を取得します。全体・年別・月別・日別を選べます。"""
         if period == "yearly" and (year is not None or month is not None):
             raise ValueError("Use total with year to select a single year")
         if period == "monthly" and month is not None:

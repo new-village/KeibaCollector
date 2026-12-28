@@ -64,7 +64,7 @@ def quality(table, final_post=None):
         if any(h["horse_number"] is None for h in runners):
             flags.append("unnumbered")
         return {"head_count": expected, "runners": len(runners), "flags": flags}
-    # The +20 minute check expects the post-time stamp, not a fresh live quote.
+    # Settlement stamps refer to post time even when collected later.
     at = final_post or table["collected_at"][0].as_py()
     times = market_times(table)
     minutes = {}

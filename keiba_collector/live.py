@@ -282,7 +282,7 @@ def _collect(writer, client, settings, now, sleep, stopping, limits):
         return
 
     # Cloud Run starts a few seconds after the scheduled minute. Include the
-    # opening slot (09:30 post, 08:30 odds) but never replay it on a later restart.
+    # opening slot but never replay it on a later restart.
     since = start if started < start + MINUTE else started
     ids = set(client.race_list(day.year, day.month, day.day))
     if any(
