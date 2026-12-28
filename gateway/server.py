@@ -28,6 +28,7 @@ REST_PATHS = (
     "/stats/storage",
     "/stats/votes",
     "/votes/{race_id}",
+    "/live/{race_id}",
     "/quality",
     "/schema",
     "/races",
@@ -101,7 +102,16 @@ def create_gateway(base: str, backend: str, key: bytes):
             k: v
             for k, v in request.query_params.items()
             if k
-            in {"date", "year", "month", "limit", "bet_type", "offset", "winners_only"}
+            in {
+                "date",
+                "year",
+                "month",
+                "limit",
+                "bet_type",
+                "offset",
+                "winners_only",
+                "event_id",
+            }
         }
         return await to_thread.run_sync(proxy, path, params)
 
@@ -150,6 +160,25 @@ def create_gateway(base: str, backend: str, key: bytes):
         return query("/races/" + race_id)
 
     @mcp.tool(annotations=READ_ONLY)
+    def live_snapshots(
+        race_id: str,
+        event_id: str | None = None,
+        bet_type: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ):
+        """収集枠ごとの状態・時刻・品質。event_id で出馬表や結果の版を、bet_type 併用で券種別オッズを参照します。"""
+        if not re.fullmatch(r"[0-9]{16}", race_id):
+            raise ValueError("Expected a JRA race ID")
+        return query(
+            "/live/" + race_id,
+            event_id=event_id,
+            bet_type=bet_type,
+            offset=offset,
+            limit=limit,
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
     def vote_statistics(year: int | None = None, month: int | None = None):
         """JRAの券種別発売票数、発売金額、返還票数、買い目数。全期間・年・年月で集計します。"""
         return query("/stats/votes", year=year, month=month)
@@ -182,7 +211,7 @@ def create_gateway(base: str, backend: str, key: bytes):
         year: int | None = None,
         month: int | None = None,
     ):
-        """全体・年別・月別・日別の収集件数と鮮度。odds は保存時点数、odds_races は対象レース数。前日・当日時系列・確定別と発売票数も返します。年別は引数なし、月別は年で絞り込み可。"""
+        """レース、出走馬などの収集件数と最新の開催日を取得します。全体・年別・月別・日別を選べます。"""
         if period == "yearly" and (year is not None or month is not None):
             raise ValueError("Use total with year to select a single year")
         if period == "monthly" and month is not None:

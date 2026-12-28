@@ -27,7 +27,14 @@ def quote(hour=10, minute=20):
                 "race_id": RID,
                 "source_time": "1000",
                 "collected_at": datetime(2026, 12, 13, hour, minute, tzinfo=JST),
-                "win": [{"race_id": RID, "numbers": [1], "odds": 3.5}],
+                "win": [
+                    {
+                        "race_id": RID,
+                        "numbers": [1],
+                        "odds": 3.5,
+                        "source_time": time(10),
+                    }
+                ],
             }
         ],
         schema=HISTORY,

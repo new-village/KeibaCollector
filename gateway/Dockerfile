@@ -4,5 +4,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && pip check
 COPY __init__.py server.py gateway/
+RUN chmod -R a=rX gateway
 USER 65532:65532
 ENTRYPOINT ["python", "-m", "gateway.server"]

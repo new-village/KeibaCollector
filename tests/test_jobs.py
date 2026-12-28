@@ -50,7 +50,7 @@ def test_weekly_jst_cross_year(monkeypatch, client, tmp_path):
     assert summary(partition(tmp_path, 2026, 1))["pending_results"] == [last]
 
 
-def test_weekly_empty_or_unpublished(client, tmp_path):
+def test_weekly_empty_or_unpublished(client, tmp_path, caplog):
     client.race_list.return_value = []
     jobs.weekly(tmp_path)
     client.load.assert_not_called()
@@ -59,6 +59,7 @@ def test_weekly_empty_or_unpublished(client, tmp_path):
     client.load.side_effect = ks.DataNotFoundError("entry", rid, "unavailable")
     jobs.weekly(tmp_path)
     client.load.assert_called_once_with("entry", rid)
+    assert "weekly failures" not in caplog.text
     assert not list(tmp_path.rglob("*.parquet"))
 
 
@@ -72,7 +73,7 @@ def test_history_preserves_complete_and_adds_other_starts(
     odds.update(
         race_id=RID,
         source_time=time(10),
-        win=[{"race_id": RID, "odds": 4.5, "numbers": (1,)}],
+        win=[{"race_id": RID, "odds": 4.5, "numbers": (1,), "source_time": time(10)}],
     )
     result = (
         {"race_id": RID, "weather": "晴"},
@@ -289,6 +290,7 @@ def test_weekly_all_stages_continue_and_report_at_end(tmp_path, client, caplog):
     assert profiles["horse_id"].to_pylist() == [horses[0], horses[2]]
     assert caplog.messages[0] == "weekly failures=4"
     logs = [json.loads(CloudFormatter().format(r)) for r in caplog.records]
+    assert logs[0]["job"] == "weekly" and logs[0]["failed_items"] == 4
     assert all(log["severity"] == "ERROR" for log in logs)
     assert [(log["api"], log["target"], log["error_type"]) for log in logs[1:]] == [
         ("race_list", "2025-12-28", "FetchError"),

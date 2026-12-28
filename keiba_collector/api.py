@@ -8,7 +8,7 @@ import keibascraper as ks
 from fastapi import FastAPI, HTTPException, Query
 from fastapi import Path as PathParam
 
-from . import races, stats, votes
+from . import live_view, races, stats, votes
 from .ids import READ_PATTERN
 from .inventory import Inventory
 from .odds import HISTORY
@@ -63,6 +63,34 @@ def create_app(root: Path, *, bucket=None) -> FastAPI:
         detail = races.race_detail(root, day, race_id)
         if detail is None:
             raise HTTPException(404, "Race not collected")
+        return detail
+
+    @app.get("/live/{race_id}", tags=["races"])
+    def live(
+        race_id: Annotated[str, PathParam(pattern=r"^[0-9]{16}$")],
+        event_id: Annotated[str | None, Query(pattern=r"^[a-f0-9]{32}$")] = None,
+        bet_type: ks.BetType | None = None,
+        offset: Annotated[int, Query(ge=0, le=100000)] = 0,
+        limit: Annotated[int, Query(ge=0, le=500)] = 50,
+    ):
+        """収集予定・実績・品質の一覧。event_id で保存版を指定。オッズの明細には bet_type が必要です。"""
+        try:
+            date.fromisoformat(race_id[:8])
+        except ValueError:
+            raise HTTPException(422, "Invalid race date") from None
+        if event_id is None:
+            detail = live_view.timeline(root, race_id)
+        else:
+            try:
+                detail = live_view.detail(
+                    root, race_id, event_id, bet_type, offset, limit
+                )
+            except ValueError:
+                raise HTTPException(
+                    422, "Invalid snapshot or missing bet_type"
+                ) from None
+        if detail is None:
+            raise HTTPException(404, "Snapshot not available")
         return detail
 
     @app.get("/votes/{race_id}", tags=["votes"])

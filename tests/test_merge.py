@@ -91,7 +91,9 @@ def test_result_replaces_whole_records_and_preserves_odds(tmp_path, client):
     client.race_list.return_value = [RID]
     odds = {kind: [] for kind in get_args(ks.BetType)}
     odds.update(race_id=RID, source_time=time(10, 5))
-    odds["win"] = [{"race_id": RID, "numbers": (1,), "odds": 2.2}]
+    odds["win"] = [
+        {"race_id": RID, "numbers": (1,), "odds": 2.2, "source_time": time(10, 5)}
+    ]
     client.load.side_effect = [
         (race("result"), [runner(rank=1), runner(OTHER, rank=2)]),
         odds,
@@ -201,7 +203,9 @@ def test_overwrite_completed_result_and_restore_with_collect(tmp_path, client, s
     )
     odds = {m: [] for m in get_args(ks.BetType)}
     odds.update(race_id=RID, source_time=time(9, 40))
-    odds["win"] = [{"race_id": RID, "numbers": (1,), "odds": 2.4}]
+    odds["win"] = [
+        {"race_id": RID, "numbers": (1,), "odds": 2.4, "source_time": time(9, 40)}
+    ]
     client.race_list.return_value = [RID]
     client.load.side_effect = [result, odds]
     collect_month(client, tmp_path, 2025, 6, today(), CollectionFailures())

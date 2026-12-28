@@ -58,16 +58,23 @@ def _bucket(name):
     return storage.Client().bucket(name)
 
 
+def batch_bucket(root):
+    name = os.getenv("BATCH_BUCKET")
+    if not name:
+        return None
+    if root != Path(os.environ["DATA_DIR"]):
+        raise ValueError("BATCH_BUCKET requires the configured data directory")
+    return _bucket(name)
+
+
 @contextmanager
 def batch_reader(root, path):
     """Project the just-published results by generation, bypassing stale FUSE entries."""
-    name = os.getenv("BATCH_BUCKET")
-    if not name:
+    bucket = batch_bucket(root)
+    if bucket is None:
         yield path if path.is_file() else None
         return
-    if root != Path(os.environ["DATA_DIR"]):
-        raise ValueError("BATCH_BUCKET requires the configured data directory")
-    blob = _bucket(name).get_blob(
+    blob = bucket.get_blob(
         path.relative_to(root).as_posix(), timeout=15, retry=WRITE_RETRY
     )
     if blob is None:
@@ -86,12 +93,10 @@ def batch_reader(root, path):
 @contextmanager
 def batch_file(root, path):
     """Non-live jobs opt in at deployment. Live manages its own retry and journal."""
-    name = os.getenv("BATCH_BUCKET")
-    if not name:
+    bucket = batch_bucket(root)
+    if bucket is None:
         yield path
         return
-    if root != Path(os.environ["DATA_DIR"]):
-        raise ValueError("BATCH_BUCKET requires the configured data directory")
     key = path.relative_to(root).as_posix()
-    with edit_object(_bucket(name), key) as work:
+    with edit_object(bucket, key) as work:
         yield work / key

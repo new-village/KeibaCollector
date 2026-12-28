@@ -1,0 +1,44 @@
+[[updates]]
+offset_minutes = -75
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -47
+fetch = ["entry"]
+publish = false
+
+[[updates]]
+offset_minutes = -21
+fetch = ["entry", "odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -7
+fetch = ["entry", "odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -2
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = -1
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = 0
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = 1
+fetch = ["odds"]
+publish = false
+
+[[updates]]
+offset_minutes = 20
+fetch = ["result", "odds"]
+publish = false

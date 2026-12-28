@@ -324,3 +324,22 @@ def test_odds_breakdown_per_race_and_period(api, tmp_path):
         assert report["advance_odds_races"] == report["intraday_odds_races"] == 1
         assert report["intraday_odds"] == report["final_odds_races"] == 2
     assert api.get("/quality").json()["final_odds"]["missing_ids"] == [D]
+
+
+def test_cli_binds_only_to_loopback_outside_cloud_run(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from keiba_collector.__main__ import main
+
+    run = Mock()
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.delenv("STATS_BUCKET", raising=False)
+    monkeypatch.setattr("uvicorn.run", run)
+    monkeypatch.setattr(
+        "sys.argv", ["keiba_collector", "api", "--data-dir", str(tmp_path)]
+    )
+    main()
+    assert run.call_args.kwargs["host"] == "127.0.0.1"
+    monkeypatch.setenv("K_SERVICE", "test")
+    main()
+    assert run.call_args.kwargs["host"] == "0.0.0.0"

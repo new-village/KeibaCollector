@@ -43,7 +43,14 @@ class Fake:
             if getattr(self, "no_odds", False):
                 raise ks.DataNotFoundError("odds", rid, "unavailable")
             odds = {
-                bet: [{"race_id": rid, "numbers": (1, 2, 3), "odds": 123.4}]
+                bet: [
+                    {
+                        "race_id": rid,
+                        "numbers": (1, 2, 3),
+                        "odds": 123.4,
+                        "source_time": time(12, 5),
+                    }
+                ]
                 for bet in get_args(ks.BetType)
             }
             return dict(odds, race_id=rid, source_time=time(12, 5))
@@ -199,6 +206,7 @@ def test_history_reports_all_failures_after_collecting_horses(
     assert saved["horse_id"].to_pylist() == [horses[0], horses[2]]
     assert caplog.messages[0] == "history failures=5"
     logs = [json.loads(CloudFormatter().format(r)) for r in caplog.records]
+    assert logs[0]["job"] == "history" and logs[0]["failed_items"] == 5
     assert all(row["severity"] == "ERROR" for row in logs)
     assert [(row["api"], row["target"], row["error_type"]) for row in logs[1:]] == [
         ("race_list", "2026-01", "FetchError"),
