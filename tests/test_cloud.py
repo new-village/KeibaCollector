@@ -36,8 +36,19 @@ def invoke(tmp_path):
     return run
 
 
+def test_setup_creates_one_job_identity(invoke):
+    commands = invoke(
+        "setup.sh", GITHUB_REPOSITORY="test/collector", REPOSITORY_ID="42"
+    )
+    accounts = [c for c in commands if "iam service-accounts create" in c]
+    assert len(accounts) == 1 and "create keiba-collector-job " in accounts[0]
+    grants = [c for c in commands if "storage buckets add-iam-policy-binding" in c]
+    assert len(grants) == 1 and "--role=roles/storage.objectUser" in grants[0]
+    assert "--member=serviceAccount:keiba-collector-job@" in grants[0]
+
+
 def test_default_jobs_and_explicit_schedule(invoke):
-    commands = invoke("deploy.sh", "test", JOBS_ONLY="1")
+    commands = invoke("deploy.sh", "test")
     assert len(commands) == 3
     assert "jobs deploy keiba-collector-history " in commands[0]
     assert "--args=--previous-month" in commands[0]

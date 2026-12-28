@@ -91,8 +91,7 @@ def main():
             metavar="RACE_ID",
             type=numeric("[0-9]{16}", "a 16-digit race ID"),
         )
-    api = commands.add_parser("api", help="保存データを参照するAPIを起動する")
-    for cmd in (history, weekly, live, entry, odds, api):
+    for cmd in (history, weekly, live, entry, odds):
         cmd.add_argument(
             "--data-dir",
             type=Path,
@@ -106,22 +105,6 @@ def main():
         logging.basicConfig(level=logging.INFO, handlers=[handler])
     else:
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    if args.command == "api":
-        import uvicorn
-
-        from .api import create_app
-
-        bucket = None
-        if name := os.getenv("STATS_BUCKET"):
-            from google.cloud import storage
-
-            bucket = storage.Client().bucket(name)
-        uvicorn.run(
-            create_app(args.data_dir, bucket=bucket),
-            host="0.0.0.0" if os.getenv("K_SERVICE") else "127.0.0.1",
-            port=int(os.getenv("PORT", "8080")),
-        )
-        return
 
     from . import jobs
 

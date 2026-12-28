@@ -7,7 +7,6 @@ from itertools import groupby
 import keibascraper as ks
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pydantic import BaseModel
 
 from .ids import CANCELLED, JRA
 from .snapshots import batch_file, batch_reader
@@ -25,29 +24,6 @@ VOTES = pa.schema(
         ("tickets", pa.list_(arrow_type(ks.Vote))),
     ]
 )
-SUMMARY = VOTES.names[:-1]
-
-
-class Ticket(ks.Vote):
-    bet_type: ks.BetType
-
-
-class MarketSummary(BaseModel):
-    bet_type: ks.BetType
-    total_votes: int
-    amount_yen: int
-    refunded_votes: int
-    selections: int
-
-
-class VoteDetail(BaseModel):
-    race_id: str
-    markets: list[MarketSummary]
-    total: int
-    offset: int
-    limit: int
-    next_offset: int | None
-    tickets: list[Ticket]
 
 
 def vote_path(root, rid):
@@ -106,11 +82,11 @@ def market_rows(rid, data):
     return pa.Table.from_pylist(rows, schema=VOTES)
 
 
-def read_votes(path, *, summary=False):
+def read_votes(path):
     with pq.ParquetFile(path) as f:
         if not f.schema_arrow.equals(VOTES):
             raise ValueError("Unexpected votes schema")
-        table = f.read(columns=SUMMARY if summary else None, use_threads=False)
+        table = f.read(use_threads=False)
     keys = list(
         zip(table["race_id"].to_pylist(), table["bet_type"].to_pylist(), strict=True)
     )
@@ -165,46 +141,3 @@ def collect_votes(client, root, year, month, cutoff, failures):
             len(updates),
             len(missing) - len(updates),
         )
-
-
-def detail(root, rid, bet_type, winners_only, offset, limit):
-    """Return market totals plus a bounded page in report order."""
-    path = vote_path(root, rid)
-    if not path.is_file():
-        return None
-    table = read_votes(path)
-    summaries = []
-    page = []
-    count = 0
-    for index, race in enumerate(table["race_id"].to_pylist()):
-        if race != rid:
-            continue
-        market = table["bet_type"][index].as_py()
-        summary = {k: table[k][index].as_py() for k in SUMMARY if k != "race_id"}
-        summary["amount_yen"] = 100 * summary["total_votes"]
-        summaries.append(summary)
-        if bet_type and market != bet_type:
-            continue
-        rows = table["tickets"][index].values
-        if winners_only:
-            rows = rows.filter(rows.field("is_winner"))
-        start = max(offset - count, 0)
-        if limit > len(page) and start < len(rows):
-            page.extend(
-                {"bet_type": market, **row}
-                for row in rows.slice(start, limit - len(page)).to_pylist()
-            )
-        count += len(rows)
-    if not summaries:
-        return None
-    return {
-        "race_id": rid,
-        "markets": summaries,
-        "total": count,
-        "offset": offset,
-        "limit": limit,
-        "next_offset": offset + len(page)
-        if limit and offset + len(page) < count
-        else None,
-        "tickets": page,
-    }
