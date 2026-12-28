@@ -78,6 +78,33 @@ LIVE_ONLY=1 ./cloud/schedule.sh
 - Cloud Logging では `delay_seconds` が取得開始の遅れ、`Live journal` が一時記録の所要時間、`Live saved` が保存時間と待機中の予定数、`Live recovery pending` が起動時の未反映件数です。保存失敗時は原因を解消し、[復旧手順](../README.md#保存と異常終了からの復旧)に従ってください。
 - 一時記録の作成時に Cloud Storage が返す作成時刻を、送信開始から応答受信までの区間と比較します。区間から2秒を超えて外れる場合は `Live clock skew` を警告します。時計の自動補正は行いません。取得遅延は別途 `delay_seconds` で確認します。
 
+### 収集の抜けを後から調べる
+
+[予定枠と保存版](../docs/live.md)は既存バケットに保存します。通常は成功1件につき圧縮した入力と小さな JSON の2オブジェクト、失敗時は JSON だけが増えます。バケットのバージョニングは不要です。保存期間を決める場合は `live/rows/v1/` と `live/events/v1/` を同じ期間残します。
+
+ジョブの終了状態にかかわらず、Cloud Logging で次の条件に該当する実行を調べられます。`weekly` と `history` の個別エラーは従来どおり `api` と `target` を持ちます。`live` の本文は `jsonPayload.message` にあります。追加記録の失敗は `Live receipt` を含む警告です。品質の検知件数は `jsonPayload.quality_flags`、追加記録の保存失敗件数は `jsonPayload.receipt_failures` に集計します。アラートの設定はありません。
+
+```text
+resource.type="cloud_run_job"
+resource.labels.job_name=~"^keiba-collector-(weekly|history|live)$"
+(jsonPayload.failed_items>0 OR jsonPayload.missed_slots>0 OR jsonPayload.late_slots>0
+ OR jsonPayload.unconfirmed>0 OR jsonPayload.interrupted=true
+ OR jsonPayload.message:"Live receipt")
+```
+
+### 任意の Pub/Sub 連携
+
+通常の収集と参照は Pub/Sub を使用しません。既存の購読先に保存完了を渡したい場合だけ、バケットの Cloud Storage サービスエージェントが発行権限を持つトピックを用意します。同じ設定の重複登録を避け、次の一度限りの設定をデプロイから分離してください。
+
+```sh
+gcloud storage buckets notifications create "gs://${PROJECT_ID}-keiba-collector" \
+  --project="$PROJECT_ID" --event-types=OBJECT_FINALIZE \
+  --object-prefix=live/events/v1/ --payload-format=none \
+  --topic="projects/$PROJECT_ID/topics/keiba-live" --skip-topic-setup
+```
+
+通知の `attributes.objectId` は JSON への参照です。失敗や中止も含むため、入力の有無は本文の `status` と `snapshot` で確認してください。配信順や回数には依存せず、レース単位で保存済みの版を読み直します。再配信でもファイル名の `event_id` は同じです。人への通知や常駐の受信サービスは作成しません。
+
 ## 動作確認
 
 各ジョブはコマンドを固定し、[実行時の引数](https://cloud.google.com/run/docs/execute/jobs) には対象期間やレースIDだけを渡します。次の例では収集せずに起動を確認できます。
@@ -98,7 +125,7 @@ curl -fsS -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/h
 `keiba-collector-gateway` は読み取り専用の REST と MCP（Streamable HTTP）を提供します。Muse のカスタムコネクターにはゲートウェイの URL に `/mcp` を付けて設定し、キーは認証情報の専用入力欄に保存します。通常のチャット、URL、ソースコードには入れないでください。
 
 - `X-API-Key: <キー>` を指定します。Bearer 形式のみ対応のクライアントでは `Authorization: Bearer <キー>` を使えます。どちらか片方だけを送ってください。
-- MCP のツールは `statistics`、`vote_statistics`、`votes`、`list_races`、`race_detail`、`quality`、`storage`、`schema` です。同じホストの [REST API](../README.md#参照api) と `/openapi.json` にもキーが必要です。
+- MCP のツールは `statistics`、`vote_statistics`、`votes`、`list_races`、`race_detail`、`live_snapshots`、`quality`、`storage`、`schema` です。同じホストの [REST API](../README.md#参照api) と `/openapi.json` にもキーが必要です。
 - ゲートウェイはリクエストごとにキーを検証します。内部 API は引き続き IAM 認証を必須とし、ゲートウェイのサービスアカウントで GET のみを送ります。クライアントのキーは転送しません。
 
 ### 構築とキーの交換

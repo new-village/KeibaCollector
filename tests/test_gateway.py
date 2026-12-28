@@ -82,6 +82,7 @@ def test_read_with_key(gateway, auth):
     assert {t["name"] for t in tools} == {
         "list_races",
         "race_detail",
+        "live_snapshots",
         "statistics",
         "votes",
         "vote_statistics",
@@ -201,3 +202,25 @@ def test_vote_routes_and_mcp(gateway):
         )
         assert not reply.json()["result"]["isError"]
         assert backend.call_args.args[1] == path
+
+
+def test_live_snapshot_read_only(gateway):
+    client, backend = gateway
+    path = "/live/2026122706050806"
+    args = {"event_id": "a" * 32, "bet_type": "trio", "offset": "1", "limit": "10"}
+    assert client.post(path, headers=AUTH).status_code == 405
+    assert client.get(path, headers=AUTH, params=args).status_code == 200
+    backend.assert_called_once_with(API, path, args)
+    request = {
+        **MCP,
+        "method": "tools/call",
+        "params": {
+            "name": "live_snapshots",
+            "arguments": {"race_id": path.split("/")[-1]},
+        },
+    }
+    response = client.post("/mcp", headers={**ACCEPT, **AUTH}, json=request)
+    assert not response.json()["result"]["isError"]
+    backend.assert_called_with(
+        API, path, {"event_id": None, "bet_type": None, "limit": 50, "offset": 0}
+    )

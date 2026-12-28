@@ -9,10 +9,11 @@ import keibascraper as ks
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from . import feed
 from .ids import CANCELLED, JRA, is_synthetic
 from .merge import apply_race, with_column
-from .odds import daily_quote, fetch_odds, ingest_odds, save_history
-from .snapshots import batch_file
+from .odds import JST, confirmed, daily_quote, fetch_odds, ingest_odds, save_history
+from .snapshots import batch_bucket, batch_file
 from .storage import MARKETS, partition, publish, read_rows, replace_horses, summary
 from .votes import collect_votes
 
@@ -31,7 +32,12 @@ class CollectionFailures:
     def report(self, job):
         if not self.items:
             return
-        logger.error("%s failures=%d", job, len(self.items))
+        logger.error(
+            "%s failures=%d",
+            job,
+            len(self.items),
+            extra={"fields": {"job": job, "failed_items": len(self.items)}},
+        )
         for api, target, kind, reason in self.items:
             logger.error(
                 "%s api=%s target=%s %s: %s",
@@ -84,8 +90,10 @@ def store_entities(
     skip_unpublished=False,
     protect_results=False,
     failures: CollectionFailures | None = None,
+    send=None,
 ):
     """Fetch keyed race cards or horse starts and group updates by month."""
+    cards = []
     months = defaultdict(list)
     profiles = []
     horse_ids = set()
@@ -129,9 +137,18 @@ def store_entities(
             if race["race_id"] != entity_id:
                 raise ValueError(f"Inconsistent {source}: {entity_id}")
             months[entity_id[:6]].append((source, race, runners))
+            if source == "entry" and send:
+                cards.append(
+                    (feed.event(entity_id, "card", datetime.now(JST)), (race, runners))
+                )
             horse_ids.update(r["horse_id"] for r in runners if r.get("horse_id"))
 
-    save_races(root, months, protect_results=source == "horse" or protect_results)
+    merged = save_races(
+        root, months, protect_results=source == "horse" or protect_results
+    )
+    for info, card in cards:
+        if info["race_id"] in merged:
+            send({**info, **merged[info["race_id"]]}, card, saved=True)
     if profiles:
         replace_horses(root, profiles)
     return horse_ids
@@ -147,13 +164,17 @@ def with_odds(row, snapshot):
 
 def save_races(root, months, *, protect_results=False, post_odds=None):
     """Apply already fetched records without a second request to JRA."""
+    merged = {}
     for ym, records in months.items():
         year, month = int(ym[:4]), int(ym[4:])
         with batch_file(root, partition(root, year, month)) as path:
-            _save_partition(path, year, month, records, protect_results, post_odds)
+            _save_partition(
+                path, year, month, records, protect_results, post_odds, merged
+            )
+    return merged
 
 
-def _save_partition(path, year, month, records, protect_results, post_odds):
+def _save_partition(path, year, month, records, protect_results, post_odds, merged):
     info = {
         "year": year,
         "month": month,
@@ -187,13 +208,26 @@ def _save_partition(path, year, month, records, protect_results, post_odds):
         if rid not in rows and not is_synthetic(rid):
             info["closed"] = False
         apply_race(rows, source, race, runners)
+        if source in ("entry", "result"):
+            after = rows[rid]["runners"][0].values
+            merged[rid] = {
+                "merged_runners": len(after),
+                "merged_unnumbered": after.field("horse_number").null_count,
+            }
+            if race.get("head_count") is not None and len(after) != race["head_count"]:
+                logger.warning(
+                    "Merged card head_count race=%s expected=%d rows=%d",
+                    rid,
+                    race["head_count"],
+                    len(after),
+                )
         if source == "result":
             # Only the post-time key represents final prices in KeibaScraper.
             # Keep other quotes in the daily file so the monthly job can retry.
             if post_odds and rid in post_odds:
                 snapshot = post_odds[rid]
                 post = race.get("race_time")
-                if post and snapshot["source_time"][0].as_py() == post.strftime("%H%M"):
+                if post and confirmed(snapshot, post):
                     rows[rid] = with_odds(rows[rid], snapshot)
                 else:
                     logger.warning("No confirmed post-time odds for %s", rid)
@@ -309,8 +343,7 @@ def _collect_month(client, root, path, year, month, cutoff, failures):
             )
             continue
         post = rows[rid]["race_time"][0].as_py()
-        stamp = snapshot["source_time"][0].as_py()
-        if stamp == "0000" or (post and stamp != post.strftime("%H%M")):
+        if not confirmed(snapshot, post):
             failures.record(
                 "odds",
                 rid,
@@ -393,7 +426,7 @@ def history(
         failures.report("history")
 
 
-def collect_advance_odds(root, client, ids, failures: CollectionFailures):
+def collect_advance_odds(root, client, ids, failures: CollectionFailures, send):
     """Publish tomorrow's available prices before the longer horse phase."""
     snapshots = []
     failed = 0
@@ -411,6 +444,17 @@ def collect_advance_odds(root, client, ids, failures: CollectionFailures):
             continue
         snapshots.append(row)
     save_history(root, snapshots)
+    for row in snapshots:
+        send(
+            feed.event(
+                row["race_id"][0].as_py(),
+                "advance",
+                row["collected_at"][0].as_py(),
+                stored_key="0000",
+            ),
+            row,
+            saved=True,
+        )
     logger.info(
         "Advance odds: scheduled=%d saved=%d failed=%d",
         len(ids),
@@ -423,7 +467,7 @@ def weekly(root: Path):
     start = today()
     failures = CollectionFailures()
     try:
-        with ks.Client() as client:
+        with ks.Client() as client, feed.recording(root, batch_bucket(root)) as send:
             ids = set()
             tomorrow = set()
             for offset in range(8):
@@ -448,16 +492,17 @@ def weekly(root: Path):
                 sorted(ids),
                 failures=failures,
                 protect_results=True,
+                send=send,
             )
-            collect_advance_odds(root, client, sorted(tomorrow), failures)
+            collect_advance_odds(root, client, sorted(tomorrow), failures, send)
             fetch_horses(root, client, horse_ids, failures=failures)
     finally:
         failures.report("weekly")
 
 
 def entry(root: Path, race_id: str):
-    with ks.Client() as client:
-        store_entities(root, client, "entry", [race_id])
+    with ks.Client() as client, feed.recording(root, batch_bucket(root)) as send:
+        store_entities(root, client, "entry", [race_id], send=send)
 
 
 def odds(root: Path, race_id: str):

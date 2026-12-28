@@ -26,6 +26,10 @@ HISTORY = pa.schema(
 )
 
 
+class InvalidOdds(ValueError):
+    """An inconsistent response must never be assigned to a different race."""
+
+
 def history_path(root: Path, rid: str) -> Path:
     return (
         root
@@ -52,7 +56,7 @@ def fetch_odds(client, rid, *, now=None):
         or data["race_id"] != rid
         or any(q["race_id"] != rid for market in MARKETS for q in data[market])
     ):
-        raise ValueError(f"Inconsistent odds: {rid}")
+        raise InvalidOdds(f"Inconsistent odds: {rid}")
     stamp = data["source_time"]
     if stamp is None or not any(data[m] for m in MARKETS):
         logger.warning("No timestamped odds for %s", rid)
@@ -72,6 +76,29 @@ def daily_time(row, *, final=False):
         "9999"
         if final
         else row["collected_at"][0].as_py().astimezone(JST).strftime("%H%M")
+    )
+
+
+def market_times(row):
+    """Distinct actual publication times per offered market, not the outer key."""
+    return {
+        market: values.values.field("source_time").unique().to_pylist()
+        for market in MARKETS
+        if (values := row[market][0]).is_valid and len(values)
+    }
+
+
+def confirmed(row, post):
+    """An empty (unsold) market is fine. A stale or untimed one is not final."""
+    stamp = row["source_time"][0].as_py()
+    if stamp == "0000" or (post and stamp != post.strftime("%H%M")):
+        return False
+    times = market_times(row)
+    return bool(times) and all(
+        len(values) == 1
+        and values[0] is not None
+        and values[0].strftime("%H%M") == stamp
+        for values in times.values()
     )
 
 
@@ -127,22 +154,20 @@ def save_history(root, observations, *, prefer_newer=False):
 
 
 def is_final(root, rid, row):
-    """Standalone odds has no live schedule. Check saved post time on race day."""
+    """Use the stored post when known. On race day require that it has passed."""
     collected = row["collected_at"][0].as_py()
     day = collected.strftime("%Y%m%d")
-    if rid[:8] != day:
-        return rid[:8] < day
-    path = partition(root, collected.year, collected.month)
-    if not path.exists():
+    if rid[:8] > day:
         return False
-    with pq.ParquetFile(path) as file:
-        cards = file.read(columns=["race_id", "race_time"]).to_pylist()
-    post = next((r["race_time"] for r in cards if r["race_id"] == rid), None)
-    return bool(
-        post
-        and collected.time() >= post
-        and row["source_time"][0].as_py() == post.strftime("%H%M")
-    )
+    path = partition(root, int(rid[:4]), int(rid[4:6]))
+    post = None
+    if path.exists():
+        with pq.ParquetFile(path) as file:
+            cards = file.read(columns=["race_id", "race_time"]).to_pylist()
+        post = next((r["race_time"] for r in cards if r["race_id"] == rid), None)
+    if rid[:8] == day and (not post or collected.time() < post):
+        return False
+    return confirmed(row, post)
 
 
 def ingest_odds(root, client, ids):
@@ -151,6 +176,12 @@ def ingest_odds(root, client, ids):
         row = fetch_odds(client, rid)
         if row is not None:
             if row["source_time"][0].as_py() != "0000":
-                row = daily_quote(row, final=is_final(root, rid, row))
+                final = is_final(root, rid, row)
+                if not final and rid[:8] != row["collected_at"][0].as_py().strftime(
+                    "%Y%m%d"
+                ):
+                    logger.warning("Skipping unconfirmed off-day quote for %s", rid)
+                    continue
+                row = daily_quote(row, final=final)
             snapshots.append(row)
     save_history(root, snapshots)

@@ -67,7 +67,7 @@ def test_history_conflict_does_not_overwrite_newer_race_card(tmp_path, remote):
             return RACE, RUNNERS
         return {
             **{m: [] for m in MARKETS},
-            "win": [{"race_id": rid, "odds": 2.2}],
+            "win": [{"race_id": rid, "odds": 2.2, "source_time": time(10)}],
             "source_time": time(10),
             "race_id": rid,
         }

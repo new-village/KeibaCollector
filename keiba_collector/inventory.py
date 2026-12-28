@@ -62,6 +62,7 @@ class Inventory:
     def files(self):
         if self.bucket is not None:
             for blob in self.bucket.list_blobs(
+                match_glob="**.parquet",
                 fields="nextPageToken,items(name,generation,size,updated)",
                 timeout=10,
                 retry=RETRY,

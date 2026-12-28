@@ -28,6 +28,7 @@ REST_PATHS = (
     "/stats/storage",
     "/stats/votes",
     "/votes/{race_id}",
+    "/live/{race_id}",
     "/quality",
     "/schema",
     "/races",
@@ -101,7 +102,16 @@ def create_gateway(base: str, backend: str, key: bytes):
             k: v
             for k, v in request.query_params.items()
             if k
-            in {"date", "year", "month", "limit", "bet_type", "offset", "winners_only"}
+            in {
+                "date",
+                "year",
+                "month",
+                "limit",
+                "bet_type",
+                "offset",
+                "winners_only",
+                "event_id",
+            }
         }
         return await to_thread.run_sync(proxy, path, params)
 
@@ -148,6 +158,25 @@ def create_gateway(base: str, backend: str, key: bytes):
         if not RACE_ID.fullmatch(race_id):
             raise ValueError("Expected a JRA or synthetic race ID")
         return query("/races/" + race_id)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def live_snapshots(
+        race_id: str,
+        event_id: str | None = None,
+        bet_type: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ):
+        """収集枠ごとの状態・時刻・品質。event_id で出馬表や結果の版を、bet_type 併用で券種別オッズを参照します。"""
+        if not re.fullmatch(r"[0-9]{16}", race_id):
+            raise ValueError("Expected a JRA race ID")
+        return query(
+            "/live/" + race_id,
+            event_id=event_id,
+            bet_type=bet_type,
+            offset=offset,
+            limit=limit,
+        )
 
     @mcp.tool(annotations=READ_ONLY)
     def vote_statistics(year: int | None = None, month: int | None = None):

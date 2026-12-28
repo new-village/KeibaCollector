@@ -5,6 +5,8 @@ __pycache__/
 .ruff_cache/
 data/
 _live/
+live/rows/
+live/events/
 *.parquet
 .env*
 .DS_Store

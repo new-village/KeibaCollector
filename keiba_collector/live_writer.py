@@ -1,5 +1,6 @@
 """Durable live observations and a single background Parquet writer."""
 
+import json
 import logging
 import os
 import time
@@ -18,9 +19,10 @@ from google.api_core.exceptions import NotFound, PreconditionFailed
 from google.cloud import storage
 from google.cloud.storage.retry import DEFAULT_RETRY
 
+from .feed import card_table, encode, recording
 from .ids import JRA
 from .jobs import save_races
-from .odds import HISTORY, JST, daily_quote, history_path, save_history
+from .odds import HISTORY, JST, confirmed, daily_quote, history_path, save_history
 from .snapshots import WRITE_RETRY, edit_object
 from .storage import SCHEMA, normalize_results, partition
 
@@ -29,21 +31,13 @@ PREFIX = "_live/pending/v1/"
 FAST_RETRY = DEFAULT_RETRY.with_timeout(6)
 
 
-def encode(table):
-    """An independent, typed record per successful fetch, never a Python pickle."""
-    buf = pa.BufferOutputStream()
-    options = pa.ipc.IpcWriteOptions(compression="zstd", use_threads=False)
-    with pa.ipc.new_file(buf, table.schema, options=options) as stream:
-        stream.write_table(table)
-    return buf.getvalue().to_pybytes()
-
-
 class Store:
     """Local files for development, immutable journal objects and CAS on Cloud Run."""
 
-    def __init__(self, root: Path, bucket=None):
+    def __init__(self, root: Path, bucket=None, send=None):
         self.root = root
         self.bucket = bucket
+        self.send = send
 
     def pending(self):
         if self.bucket is None:
@@ -113,11 +107,10 @@ class Store:
     def update(self, path, merge):
         """Merge against exactly the generation being replaced. Never use a FUSE cache here."""
         if self.bucket is None:
-            merge(self.root)
-            return
+            return merge(self.root)
         key = path.relative_to(self.root).as_posix()
         with edit_object(self.bucket, key) as work:
-            merge(work)
+            return merge(work)
 
 
 def publish_batch(store, names, *, replay):
@@ -125,9 +118,14 @@ def publish_batch(store, names, *, replay):
     quotes = defaultdict(list)
     records = defaultdict(list)
     final = {}
+    receipts = []
     for name in names:
         kind = name.rsplit("-", 1)[1].removesuffix(".arrow")
-        table = pa.ipc.open_file(pa.BufferReader(store.read(name))).read_all()
+        raw = store.read(name)
+        table = pa.ipc.open_file(pa.BufferReader(raw)).read_all()
+        if store.send and (note := (table.schema.metadata or {}).get(b"live")):
+            receipts.append((note, raw))
+            table = table.replace_schema_metadata(None)
         schema = HISTORY if kind in ("odds", "post_odds") else SCHEMA
         if kind in ("entry", "result"):
             table = normalize_results(table)
@@ -137,10 +135,12 @@ def publish_batch(store, names, *, replay):
         if not JRA.fullmatch(rid):
             raise ValueError(f"Invalid live ID: {rid}")
         if kind in ("odds", "post_odds"):
+            # Old journals could contain a mixed quote tagged as final.
+            is_final = kind == "post_odds" and confirmed(table, None)
             quotes[history_path(store.root, rid)].append(
-                daily_quote(table, final=kind == "post_odds")
+                daily_quote(table, final=is_final)
             )
-            if kind == "post_odds":
+            if is_final:
                 final[rid] = table
         elif kind in ("entry", "result"):
             race = table.to_pylist()[0]
@@ -152,17 +152,30 @@ def publish_batch(store, names, *, replay):
 
     for path, rows in quotes.items():
         store.update(path, partial(save_history, observations=rows, prefer_newer=True))
+    merged = {}
     for ym, entries in records.items():
         path = partition(store.root, int(ym[:4]), int(ym[4:]))
-        store.update(
-            path,
-            partial(
-                save_races,
-                months={ym: entries},
-                protect_results=replay,
-                post_odds=final,
-            ),
+        merged.update(
+            store.update(
+                path,
+                partial(
+                    save_races,
+                    months={ym: entries},
+                    protect_results=replay,
+                    post_odds=final,
+                ),
+            )
         )
+
+    # Only published batches produce updates. Legacy journals have no receipt.
+    for note, raw in receipts:
+        try:
+            info = json.loads(note)
+            if info["kind"] in ("entry", "result", "rescheduled"):
+                info.update(merged.get(info["race_id"], {}))
+            store.send(info, raw, saved=True)
+        except (KeyError, ValueError, TypeError):
+            logger.warning("Invalid optional live metadata", exc_info=True)
 
 
 def consume(store, queue, *, replay=False):
@@ -225,11 +238,17 @@ class Writer:
         self.names = []
         self.slot = None
 
-    def stage(self, kind, table):
+    def note(self, info, row=None):
+        if self.store.send:
+            self.store.send(info, row)
+
+    def stage(self, kind, table, info=None):
         started = time.monotonic()
         if not self.names:
             self.slot = f"{time.time_ns():020d}-{uuid4().hex}"
         name = f"{self.slot}-{len(self.names):04d}-{kind}.arrow"
+        if info is not None:
+            table = table.replace_schema_metadata({b"live": json.dumps(info).encode()})
         self.store.put(name, encode(table))
         self.names.append(name)
         logger.info(
@@ -239,10 +258,8 @@ class Writer:
             time.monotonic() - started,
         )
 
-    def race(self, kind, race, runners):
-        self.stage(
-            kind, pa.Table.from_pylist([{**race, "runners": runners}], schema=SCHEMA)
-        )
+    def race(self, kind, race, runners, info=None):
+        self.stage(kind, card_table(race, runners), info)
 
     def flush(self):
         count = len(self.names)
@@ -268,7 +285,11 @@ def live_writer(root):
             recovery.put(list(slot))
         recovery.put(None)
         writer = Writer(store, queue)
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="parquet") as pool:
+        with (
+            recording(root, store.bucket) as send,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="parquet") as pool,
+        ):
+            store.send = send
             worker = pool.submit(drain, store, recovery, queue)
             try:
                 yield writer

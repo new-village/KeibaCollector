@@ -7,7 +7,7 @@ from unittest.mock import Mock, call
 import keibascraper as ks
 import pytest
 
-from keiba_collector import live
+from keiba_collector import live, live_view
 from keiba_collector.__main__ import main
 from keiba_collector.odds import JST, history_path, read_history
 from keiba_collector.storage import MARKETS, partition, read_rows, summary
@@ -84,6 +84,7 @@ class Day:
             if stamp.time() >= post
             else stamp.time()
         )
+        markets["win"][0]["source_time"] = source_time
         return dict(markets, race_id=rid, source_time=source_time)
 
     def run(self, root, settings=SETTINGS):
@@ -126,6 +127,10 @@ def test_full_day_three_tracks_36_races(tmp_path, caplog):
     assert summary(partition(tmp_path, 2026, 12))["pending_results"] == []
     assert len([k for k, r, t in day.calls if k == "result"]) == 36
     for rid, post in posts.items():
+        history = live_view.timeline(tmp_path, rid)
+        assert len(history["events"]) == 16
+        assert len(history["slots"]) == 15
+        assert all(s["status"] == "ok" for s in history["slots"])
         assert entries[rid]["race_time"][0].as_py() == post
         stamp = datetime.combine(day.current.date(), post, JST)
         assert (
@@ -234,6 +239,14 @@ def test_cancelled_postponed_and_missing(tmp_path, caplog):
     day.posts[OTHER] = lambda now: time(10, 30) if now < at("09:40") else time(17, 5)
     day.run(tmp_path)
     assert "skipped=['" + RID + "'" in caplog.text
+    assert (
+        live_view.timeline(tmp_path, "2026121306050402")["events"][0]["status"]
+        == "cancelled"
+    )
+    assert (
+        live_view.timeline(tmp_path, "2026121306050403")["events"][0]["status"]
+        == "stopped"
+    )
     assert day.quotes() == ["09:00", "09:30"]
     assert day.quotes(OTHER) == ["09:30"]
     assert Counter(r for kind, r, _ in day.calls if kind == "odds") == {
@@ -638,6 +651,14 @@ def test_summary_distinguishes_missing_unconfirmed_and_colliding_quotes(
     assert f"missing_results=['{RID}'] missing_finals=['{RID}']" in summary_line
     rows = read_history(history_path(tmp_path, RID))
     assert rows[RID, "0959"]["collected_at"][0].as_py() == at("09:59:02")
+    events = live_view.timeline(tmp_path, RID)["events"]
+    same_minute = [e for e in events if e.get("stored_key") == "0959"]
+    assert [e["collected_at"] for e in same_minute] == [
+        at("09:59:01").isoformat(),
+        at("09:59:02").isoformat(),
+    ]
+    assert len({e["snapshot"] for e in same_minute}) == 2
+    assert all((tmp_path / e["snapshot"]).is_file() for e in same_minute)
 
 
 def test_time_limited_observation_precedes_delayed_settlement(tmp_path):

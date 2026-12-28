@@ -241,3 +241,35 @@ def test_history_unconfirmed_quote_keeps_retry_open(tmp_path, client):
     assert failures.items[0][:3] == ("odds", RID, "DataNotFoundError")
     assert summary(partition(tmp_path, 2025, 6))["missing_odds"] == [RID]
     assert not history_path(tmp_path, RID).exists()
+
+
+def test_cannot_override_past_final_with_mixed_or_early_prices(
+    tmp_path, client, monkeypatch
+):
+    from keiba_collector.jobs import save_races
+
+    save_races(
+        tmp_path,
+        {
+            "202506": [
+                (
+                    "result",
+                    {"race_id": RID, "race_time": time(9, 40)},
+                    [{"race_id": RID, "horse_id": "2022100001"}],
+                )
+            ]
+        },
+    )
+    clock(monkeypatch, *["2025-07-03 11:00"] * 4)
+    mixed = prices(time(9, 40), 3.2)
+    mixed["trifecta"] = [
+        {"race_id": RID, "numbers": (3, 1, 2), "odds": 12.0, "source_time": time(9, 29)}
+    ]
+    missing = prices(time(9, 40), 4.2)
+    missing["win"][0]["source_time"] = None
+    for row in [prices(time(9, 40), 2.2), mixed, missing, prices(time(9, 30), 5.2)]:
+        client.load.return_value = row
+        odds(tmp_path, RID)
+    rows = read_history(history_path(tmp_path, RID))
+    assert list(rows) == [(RID, "9999")]
+    assert rows[RID, "9999"]["win"][0].as_py()[0]["odds"] == 2.2
