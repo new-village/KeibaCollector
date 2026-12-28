@@ -74,3 +74,9 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ## 関連ガイド
 
 [当日の更新時刻を変える](docs/live.md) · [保存したデータを読む](docs/data.md) · [Google Cloudで定期実行する](cloud/README.md) · [設計方針](docs/architecture.md)
+
+### 更新完了を任意の Cloud Run サービスに伝える
+
+GCS 利用時に環境変数 `UPDATE_SERVICE_URL` に Cloud Run の HTTPS オリジン（末尾のスラッシュなし）を設定すると、完了ファイルの保存後に `POST /events/update` で `bucket` と `name`（オブジェクト名）を送ります。既定は無効です。受信側で実行アカウントに呼び出しを許可し、オリジンを対象とする Google ID トークンで認証してください。ローカルファイルへの保存時は送信しません。
+
+通知は別スレッドで行い、一時障害の場合は最大2回再送します。終了時や混雑時などに通知が届かない可能性があります。受信側は同じオブジェクト名の重複を除き、保存済みの完了ファイルと照合してください。

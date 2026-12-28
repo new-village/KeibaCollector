@@ -194,3 +194,98 @@ def test_gcs_completion_is_create_only_and_follows_both_receipts(tmp_path):
     assert json.loads(objects[created[-1]])["events"] == {
         event["kind"]: event["event_id"] for event, _ in items
     }
+
+
+def test_delivery_is_opt_in_scoped_and_does_not_follow_redirects(monkeypatch):
+    from unittest.mock import Mock, patch
+
+    from keiba_collector import delivery
+
+    bucket = Mock()
+    bucket.name = "test"
+    origin = "https://events-1234.asia-northeast1.run.app"
+    with patch.object(delivery, "Thread") as thread:
+        monkeypatch.delenv("UPDATE_SERVICE_URL", raising=False)
+        delivery.notify(bucket, "notice")
+        for value in ["https://other.test", origin + "/path", "http://invalid.run.app"]:
+            monkeypatch.setenv("UPDATE_SERVICE_URL", value)
+            delivery.notify(bucket, "notice")
+        thread.assert_not_called()
+        monkeypatch.setenv("UPDATE_SERVICE_URL", origin)
+        delivery.notify(None, "notice")
+        thread.assert_not_called()
+        delivery.notify(bucket, "notice")
+        thread.return_value.start.assert_called_once()
+        kwargs = thread.call_args.kwargs
+        assert kwargs["daemon"]
+        with (
+            patch.object(delivery, "fetch_id_token", return_value="test") as token,
+            patch.object(
+                delivery.requests,
+                "post",
+                side_effect=[Mock(status_code=503), Mock(status_code=204)],
+            ) as post,
+            patch.object(delivery.time, "sleep"),
+        ):
+            kwargs["target"](*kwargs["args"])
+            assert post.call_count == 2
+            assert token.call_args.args[1] == origin
+            assert post.call_args.args == (origin + "/events/update",)
+            assert post.call_args.kwargs["json"] == {"bucket": "test", "name": "notice"}
+            assert post.call_args.kwargs["allow_redirects"] is False
+
+
+def test_failed_persistence_never_calls_receiver(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    notify = Mock()
+    monkeypatch.setattr(feed.delivery, "notify", notify)
+    monkeypatch.setattr(feed, "create", Mock(side_effect=OSError()))
+    event = feed.event(
+        RID,
+        "odds",
+        at("09:43"),
+        post=at("10:00"),
+        due=at("09:43"),
+        notify_when=["odds"],
+        revision=1,
+    )
+    with pytest.raises(OSError):
+        feed.publish_update(tmp_path, Mock(), {}, event)
+    notify.assert_not_called()
+
+
+def test_calendar_distinguishes_empty_days_and_failed_lookup(tmp_path):
+    empty = Day({})
+    empty.run(tmp_path)
+    folder = tmp_path / feed.CALENDAR / "20261213"
+    path = folder / "081500000000.json"
+    assert json.loads(path.read_bytes()) == {
+        "version": 1,
+        "day": "2026-12-13",
+        "started_at": at("08:15").isoformat(),
+        "race_ids": [],
+    }
+    failed = Day({}, start="08:30")
+    failed.race_list.side_effect = RuntimeError("unavailable")
+    with pytest.raises(RuntimeError):
+        failed.run(tmp_path)
+    assert len(list(folder.glob("*.json"))) == 1
+    race_day = Day({RID: time(10), OTHER: time(11)}, start="08:31")
+    race_day.race_list.return_value = [OTHER, RID, RID]
+    race_day.run(tmp_path)
+    assert json.loads((folder / "083100000000.json").read_bytes())["race_ids"] == [
+        RID,
+        OTHER,
+    ]
+    assert json.loads(path.read_bytes())["race_ids"] == []
+
+
+def test_calendar_failure_isolated(tmp_path, monkeypatch, caplog):
+    def offline(*args):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(feed, "publish_calendar", offline)
+    Day({RID: time(10)}).run(tmp_path, publishing())
+    assert len(notices(tmp_path)) == 1
+    assert "Live calendar publication failed" in caplog.text

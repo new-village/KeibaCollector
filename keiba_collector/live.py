@@ -270,6 +270,10 @@ def _collect(writer, client, settings, now, sleep, stopping, limits):
         for rid in ids
     ):
         raise ValueError(f"Invalid live race list for {day}")
+    try:
+        feed.publish_calendar(writer.store.root, writer.store.bucket, started, ids)
+    except Exception:  # noqa: BLE001 - calendar failures must not cost a collection
+        logger.warning("Live calendar publication failed for %s", day)
     if not ids:
         logger.info("No races on %s", day)
         return
