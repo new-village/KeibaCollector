@@ -15,9 +15,11 @@ import keibascraper as ks
 from . import feed
 from .live_writer import live_writer
 from .odds import JST, InvalidOdds, confirmed, daily_time, fetch_odds
+from .race_calendar import published_races
 
 logger = logging.getLogger(__name__)
 MINUTE = timedelta(minutes=1)
+CALENDAR_RETRIES = 10
 
 
 @dataclass(frozen=True)
@@ -258,10 +260,22 @@ def collect_day(
 def _collect(writer, client, settings, now, sleep, stopping, limits):
     started = now().astimezone(JST)
     day = started.date()
+    deadline = started + CALENDAR_RETRIES * MINUTE
+    for attempt in range(CALENDAR_RETRIES + 1):
+        if stopping.is_set():
+            return
+        try:
+            ids = set(published_races(client, day))
+            break
+        except ks.KeibaScraperError as exc:
+            remaining = (deadline - now()).total_seconds()
+            if remaining <= 0 or attempt == CALENDAR_RETRIES:
+                raise
+            logger.warning("Live calendar unavailable for %s, retrying: %s", day, exc)
+            sleep(min(60, remaining))
     # The scheduler can launch a few seconds into a minute. Earlier minutes
     # have elapsed and must not be recreated with current data on restart.
-    since = started.replace(second=0, microsecond=0)
-    ids = set(client.race_list(day.year, day.month, day.day))
+    since = now().astimezone(JST).replace(second=0, microsecond=0)
     if any(
         len(rid) != 16
         or not rid.isascii()

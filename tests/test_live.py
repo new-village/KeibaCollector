@@ -153,7 +153,7 @@ def test_full_day_three_tracks_36_races(tmp_path, caplog):
     assert day.current < at("17:00")
 
 
-def test_non_meeting_day_at_any_start_time(tmp_path):
+def test_non_meeting_day_at_any_start_time(tmp_path, quiet_day):
     for t in ("08:14", "08:15", "17:00", "18:00"):
         day = Day({}, t)
         day.run(tmp_path)
@@ -457,7 +457,7 @@ def test_blocked_writer_does_not_delay_next_fetch(tmp_path, monkeypatch):
     assert not lw.Store(tmp_path).pending()
 
 
-def test_pending_replayed_before_discovery_on_a_quiet_day(tmp_path):
+def test_pending_replayed_before_discovery_on_a_quiet_day(tmp_path, quiet_day):
     from keiba_collector import live_writer as lw
 
     store = lw.Store(tmp_path)
