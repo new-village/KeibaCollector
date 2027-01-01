@@ -13,6 +13,7 @@ from . import feed
 from .ids import CANCELLED, JRA, is_synthetic
 from .merge import apply_race, with_column
 from .odds import JST, confirmed, daily_quote, fetch_odds, ingest_odds, save_history
+from .race_calendar import published_races
 from .snapshots import batch_bucket, batch_file
 from .storage import MARKETS, partition, publish, read_rows, replace_horses, summary
 from .votes import collect_votes
@@ -475,7 +476,7 @@ def upcoming_ids(client, start, failures):
     for offset in range(8):
         day = start + timedelta(days=offset)
         try:
-            races = client.race_list(day.year, day.month, day.day)
+            races = published_races(client, day, advance=True)
         except ks.KeibaScraperError as exc:
             failures.record("race_list", day.isoformat(), exc)
             continue

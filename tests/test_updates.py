@@ -255,7 +255,7 @@ def test_failed_persistence_never_calls_receiver(monkeypatch, tmp_path):
     notify.assert_not_called()
 
 
-def test_calendar_distinguishes_empty_days_and_failed_lookup(tmp_path):
+def test_calendar_distinguishes_empty_days_and_failed_lookup(tmp_path, quiet_day):
     empty = Day({})
     empty.run(tmp_path)
     folder = tmp_path / feed.CALENDAR / "20261213"
